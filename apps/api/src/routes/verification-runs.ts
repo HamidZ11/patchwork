@@ -29,7 +29,7 @@ export function registerVerificationRunsRoutes(
 ): void {
   app.post<{ Params: { id: string } }>(
     '/patch-attempts/:id/verification-runs',
-    { preHandler: [requireAuth, deps.requireRepositoryAccess('patchAttempt')] },
+    { preHandler: [requireAuth, deps.requireRepositoryAccess('patchAttempt', 'write')] },
     async (request, reply) => {
       const patchAttempt = await getPatchAttemptForUser(
         deps.db,

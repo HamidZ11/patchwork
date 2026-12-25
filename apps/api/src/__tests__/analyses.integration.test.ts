@@ -87,6 +87,7 @@ describe('repository analyses (real database)', () => {
       fullName: 'octocat/hello-world',
       isPrivate: false,
       defaultBranch: 'main',
+      userCanWrite: true,
       ...overrides,
     };
 

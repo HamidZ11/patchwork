@@ -39,6 +39,7 @@ function fixtureContext(overrides: Partial<PublishContext> = {}): PublishContext
       'https://docs.stripe.com/changelog/basil/2025-03-31/adds-new-parent-field-to-invoicing-objects',
     providerChangeExternalId: 'basil-2025-03-31-adds-new-parent-field-to-invoicing-objects',
     migrationRequirement: 'Use invoice.parent.subscription_details.subscription instead.',
+    requestedBy: { githubUserId: 7, githubLogin: 'requester' },
     ...overrides,
   };
 }

@@ -3,6 +3,7 @@ import Link from 'next/link';
 import { notFound, redirect } from 'next/navigation';
 import { ArrowLeft, ChevronRight, ExternalLink } from 'lucide-react';
 import { apiFetch } from '@/lib/api';
+import { ErrorBanner } from '@/components/error-banner';
 import { FormSubmitButton } from '@/components/form-submit-button';
 import {
   ExplainAssessment,
@@ -133,7 +134,9 @@ type PullRequestFailureCategory =
   | 'BRANCH_COLLISION'
   | 'PATCH_APPLICATION_FAILURE'
   | 'GITHUB_API_FAILURE'
-  | 'RATE_LIMITED';
+  | 'RATE_LIMITED'
+  | 'REQUESTER_NOT_PERMITTED'
+  | 'REQUESTER_ACCESS_UNCONFIRMED';
 
 interface PullRequestAttempt {
   id: string;
@@ -190,6 +193,9 @@ interface AnalysisRunDetail {
   repositoryFullName: string;
   commitSha: string;
   evidence: AnalysisRunEvidence | null;
+  /** Whether GitHub says this viewer can write to the repository. Decides only
+   * what is offered: the API and the worker each check again. */
+  viewerCanWrite: boolean;
   assessments: AssessmentDetail[];
 }
 
@@ -211,16 +217,32 @@ const STATUS_LABEL: Record<AssessmentDetail['status'], string> = {
   NOT_AFFECTED: 'Not affected',
 };
 
+/**
+ * Where to go after an action that needs write access: back to the report,
+ * naming the reason if the API refused it because GitHub did not confirm that
+ * access (it can change between loading the page and pressing the button).
+ */
+function reportAfter(response: Response, analysisRunId: string): string {
+  const report = `/analysis-runs/${analysisRunId}`;
+  if (response.status === 403) return `${report}?error=write_access_required`;
+  if (response.status === 503) return `${report}?error=access_unconfirmed`;
+  return report;
+}
+
 async function prepareFix(assessmentId: string, analysisRunId: string) {
   'use server';
-  await apiFetch(`/impact-assessments/${assessmentId}/patch-attempts`, { method: 'POST' });
-  redirect(`/analysis-runs/${analysisRunId}`);
+  const response = await apiFetch(`/impact-assessments/${assessmentId}/patch-attempts`, {
+    method: 'POST',
+  });
+  redirect(reportAfter(response, analysisRunId));
 }
 
 async function verifyInSandbox(patchAttemptId: string, analysisRunId: string) {
   'use server';
-  await apiFetch(`/patch-attempts/${patchAttemptId}/verification-runs`, { method: 'POST' });
-  redirect(`/analysis-runs/${analysisRunId}`);
+  const response = await apiFetch(`/patch-attempts/${patchAttemptId}/verification-runs`, {
+    method: 'POST',
+  });
+  redirect(reportAfter(response, analysisRunId));
 }
 
 /**
@@ -294,8 +316,10 @@ const FOLLOW_UP_SUGGESTIONS: Record<'AFFECTED' | 'UNCERTAIN', string[]> = {
 
 async function createPullRequest(verificationRunId: string, analysisRunId: string) {
   'use server';
-  await apiFetch(`/verification-runs/${verificationRunId}/pull-requests`, { method: 'POST' });
-  redirect(`/analysis-runs/${analysisRunId}`);
+  const response = await apiFetch(`/verification-runs/${verificationRunId}/pull-requests`, {
+    method: 'POST',
+  });
+  redirect(reportAfter(response, analysisRunId));
 }
 
 function ExternalLinkIcon() {
@@ -739,9 +763,14 @@ function pullRequestStatusLabel(attempt: PullRequestAttempt): string {
     case 'OPENED':
       return `Pull request #${attempt.githubPrNumber} opened`;
     case 'REFUSED':
-      return attempt.failureCategory === 'STALE_BASE'
-        ? 'Repository has changed since this fix was verified'
-        : 'Publishing not supported for this patch attempt';
+      switch (attempt.failureCategory) {
+        case 'STALE_BASE':
+          return 'Repository has changed since this fix was verified';
+        case 'REQUESTER_NOT_PERMITTED':
+          return 'The person who asked does not have write access';
+        default:
+          return 'Publishing not supported for this patch attempt';
+      }
     case 'FAILED':
       switch (attempt.failureCategory) {
         case 'GITHUB_PERMISSION_FAILURE':
@@ -752,6 +781,8 @@ function pullRequestStatusLabel(attempt: PullRequestAttempt): string {
           return 'A branch with this name already exists';
         case 'PATCH_APPLICATION_FAILURE':
           return 'The candidate patch could not be applied to the current branch';
+        case 'REQUESTER_ACCESS_UNCONFIRMED':
+          return 'GitHub could not confirm write access';
         case 'RATE_LIMITED':
           return 'GitHub rate limit reached while publishing';
         default:
@@ -831,6 +862,16 @@ function ChainSection({
 
 function Blocked({ reason }: { reason: string }) {
   return <span className="text-xs text-fg-tertiary">{reason}</span>;
+}
+
+/** Shown to a read-only viewer where a writer gets a button, so the control's
+ * absence is explained rather than silent. */
+function NeedsWriteAccess({ action }: { action: string }) {
+  return (
+    <span className="text-xs leading-5 text-fg-tertiary">
+      {action} needs write access to this repository on GitHub. You have read access.
+    </span>
+  );
 }
 
 /** Each stage's dot tone mirrors that stage's own real status -- the same
@@ -948,11 +989,13 @@ function ExistingAssessmentPullRequest({ attempt }: { attempt: PullRequestAttemp
 
 function PullRequestSection({
   analysisRunId,
+  viewerCanWrite,
   latestVerificationRun,
   pullRequestAttempts,
   publishedForAssessment,
 }: {
   analysisRunId: string;
+  viewerCanWrite: boolean;
   latestVerificationRun: VerificationRun | undefined;
   pullRequestAttempts: PullRequestAttempt[];
   /**
@@ -1000,7 +1043,10 @@ function PullRequestSection({
         ) : (
           <div className="flex items-center gap-2">
             <span className="text-xs text-fg-tertiary">Not yet published</span>
-            {passedVerificationRunId && (
+            {passedVerificationRunId && !viewerCanWrite && (
+              <NeedsWriteAccess action="Creating a pull request" />
+            )}
+            {passedVerificationRunId && viewerCanWrite && (
               <form action={createPullRequest.bind(null, passedVerificationRunId, analysisRunId)}>
                 <FormSubmitButton
                   label="Create pull request"
@@ -1025,7 +1071,8 @@ function PullRequestSection({
                 {pullRequestStatusLabel(latest)}
               </span>
             </span>
-            {canCreate && passedVerificationRunId && (
+            {canCreate && !viewerCanWrite && <NeedsWriteAccess action="Creating a pull request" />}
+            {canCreate && passedVerificationRunId && viewerCanWrite && (
               <form action={createPullRequest.bind(null, passedVerificationRunId, analysisRunId)}>
                 <FormSubmitButton
                   label="Create pull request"
@@ -1256,11 +1303,13 @@ function EnvironmentDetail({ run, commitSha }: { run: VerificationRun; commitSha
 function VerificationSection({
   patchAttemptId,
   analysisRunId,
+  viewerCanWrite,
   commitSha,
   verificationRuns,
 }: {
   patchAttemptId: string;
   analysisRunId: string;
+  viewerCanWrite: boolean;
   commitSha: string;
   verificationRuns: VerificationRun[];
 }) {
@@ -1275,13 +1324,17 @@ function VerificationSection({
       {!latest ? (
         <div className="flex items-center gap-2">
           <span className="text-xs text-fg-tertiary">Not yet verified</span>
-          <form action={verifyInSandbox.bind(null, patchAttemptId, analysisRunId)}>
-            <FormSubmitButton
-              label="Verify in sandbox"
-              pendingLabel="Starting verification…"
-              variant={buttonVariant}
-            />
-          </form>
+          {viewerCanWrite ? (
+            <form action={verifyInSandbox.bind(null, patchAttemptId, analysisRunId)}>
+              <FormSubmitButton
+                label="Verify in sandbox"
+                pendingLabel="Starting verification…"
+                variant={buttonVariant}
+              />
+            </form>
+          ) : (
+            <NeedsWriteAccess action="Verifying a fix" />
+          )}
         </div>
       ) : (
         <>
@@ -1298,7 +1351,8 @@ function VerificationSection({
                   {verificationStatusLabel(latest)}
                 </span>
               </span>
-              {!isActive && (
+              {!isActive && !viewerCanWrite && <NeedsWriteAccess action="Verifying a fix" />}
+              {!isActive && viewerCanWrite && (
                 <form action={verifyInSandbox.bind(null, patchAttemptId, analysisRunId)}>
                   <FormSubmitButton
                     label="Verify again"
@@ -1379,11 +1433,13 @@ function VerificationSection({
 function FixStageContent({
   assessment,
   analysisRunId,
+  viewerCanWrite,
   latestAttempt,
   actionInOpening,
 }: {
   assessment: AssessmentDetail;
   analysisRunId: string;
+  viewerCanWrite: boolean;
   latestAttempt: PatchAttempt | undefined;
   /** True when the opening already renders the prepare-fix control, so this
    * stage shows only patch state/evidence. Prevents the same primary action
@@ -1401,6 +1457,7 @@ function FixStageContent({
         <PrepareFixForm
           assessmentId={assessment.id}
           analysisRunId={analysisRunId}
+          viewerCanWrite={viewerCanWrite}
           label={latestAttempt ? 'Prepare fix again' : 'Prepare fix'}
           variant={buttonVariant}
         />
@@ -1789,14 +1846,17 @@ function showPrepareFixInOpening(
 function PrepareFixForm({
   assessmentId,
   analysisRunId,
+  viewerCanWrite,
   label,
   variant,
 }: {
   assessmentId: string;
   analysisRunId: string;
+  viewerCanWrite: boolean;
   label: string;
   variant: 'primary' | 'secondary' | 'quiet';
 }) {
+  if (!viewerCanWrite) return <NeedsWriteAccess action="Preparing a fix" />;
   return (
     <form action={prepareFix.bind(null, assessmentId, analysisRunId)}>
       <FormSubmitButton label={label} pendingLabel="Preparing…" variant={variant} />
@@ -1881,6 +1941,7 @@ function supportingFacts(
 function AssessmentOpening({
   assessment,
   analysisRunId,
+  viewerCanWrite,
   latestAttempt,
   publishedPullRequest,
   evidence,
@@ -1888,6 +1949,7 @@ function AssessmentOpening({
 }: {
   assessment: AssessmentDetail;
   analysisRunId: string;
+  viewerCanWrite: boolean;
   latestAttempt: PatchAttempt | undefined;
   publishedPullRequest: PullRequestAttempt | undefined;
   /** Run-level SDK evidence: the resolved Stripe version in the header's
@@ -1994,6 +2056,7 @@ function AssessmentOpening({
       <NextAction
         assessment={assessment}
         analysisRunId={analysisRunId}
+        viewerCanWrite={viewerCanWrite}
         latestAttempt={latestAttempt}
         publishedPullRequest={publishedPullRequest}
       />
@@ -2055,11 +2118,13 @@ function StageLink({
 function NextAction({
   assessment,
   analysisRunId,
+  viewerCanWrite,
   latestAttempt,
   publishedPullRequest,
 }: {
   assessment: AssessmentDetail;
   analysisRunId: string;
+  viewerCanWrite: boolean;
   latestAttempt: PatchAttempt | undefined;
   publishedPullRequest: PullRequestAttempt | undefined;
 }) {
@@ -2099,17 +2164,21 @@ function NextAction({
     );
   } else if (latestAttempt?.status === 'GENERATED') {
     if (verification?.status === 'PASSED') {
-      text = 'The fix passed runtime verification and is ready to publish as a pull request.';
+      text = viewerCanWrite
+        ? 'The fix passed runtime verification and is ready to publish as a pull request.'
+        : 'The fix passed runtime verification. Someone with write access can publish it as a pull request.';
       actions = (
-        <StageLink stage="07" variant="primary">
-          Review and publish
+        <StageLink stage={viewerCanWrite ? '07' : '05'} variant="primary">
+          {viewerCanWrite ? 'Review and publish' : 'Review patch'}
         </StageLink>
       );
     } else if (verification && ACTIVE_VERIFICATION_STATUSES.has(verification.status)) {
       text = 'A fix is prepared and its verification is running.';
       actions = <StageLink stage="06">Follow verification</StageLink>;
     } else {
-      text = 'A fix is prepared. Review it, then verify it in a sandbox before publishing.';
+      text = viewerCanWrite
+        ? 'A fix is prepared. Review it, then verify it in a sandbox before publishing.'
+        : 'A fix is prepared. You can review it. Someone with write access can verify and publish it.';
       actions = (
         <StageLink stage="05" variant="primary">
           Review patch
@@ -2125,6 +2194,7 @@ function NextAction({
       <PrepareFixForm
         assessmentId={assessment.id}
         analysisRunId={analysisRunId}
+        viewerCanWrite={viewerCanWrite}
         label="Prepare fix"
         variant="primary"
       />
@@ -2231,11 +2301,13 @@ function selectAssessmentPublishedPullRequest(
 function AssessmentReport({
   assessment,
   analysisRunId,
+  viewerCanWrite,
   commitSha,
   evidence,
 }: {
   assessment: AssessmentDetail;
   analysisRunId: string;
+  viewerCanWrite: boolean;
   commitSha: string;
   /** Run-level applicability evidence (installed SDKs, account API version).
    * Applicability is decided from run-level facts plus this assessment's own
@@ -2256,6 +2328,7 @@ function AssessmentReport({
         <AssessmentOpening
           assessment={assessment}
           analysisRunId={analysisRunId}
+          viewerCanWrite={viewerCanWrite}
           latestAttempt={latestAttempt}
           publishedPullRequest={publishedForAssessment}
           evidence={evidence}
@@ -2328,6 +2401,7 @@ function AssessmentReport({
               <FixStageContent
                 assessment={assessment}
                 analysisRunId={analysisRunId}
+                viewerCanWrite={viewerCanWrite}
                 latestAttempt={latestAttempt}
                 actionInOpening={showPrepareFixInOpening(assessment, latestAttempt)}
               />
@@ -2343,6 +2417,7 @@ function AssessmentReport({
                 <VerificationSection
                   patchAttemptId={latestAttempt.id}
                   analysisRunId={analysisRunId}
+                  viewerCanWrite={viewerCanWrite}
                   commitSha={commitSha}
                   verificationRuns={latestAttempt.verificationRuns}
                 />
@@ -2363,6 +2438,7 @@ function AssessmentReport({
               {isGenerated && latestAttempt ? (
                 <PullRequestSection
                   analysisRunId={analysisRunId}
+                  viewerCanWrite={viewerCanWrite}
                   latestVerificationRun={latestAttempt.verificationRuns[0]}
                   pullRequestAttempts={latestAttempt.pullRequestAttempts}
                   publishedForAssessment={publishedForAssessment}
@@ -2561,8 +2637,15 @@ function defaultSelectedAssessment(assessments: AssessmentDetail[]): AssessmentD
   return assessments[0];
 }
 
-export default async function AnalysisRunPage({ params }: { params: Promise<{ id: string }> }) {
+export default async function AnalysisRunPage({
+  params,
+  searchParams,
+}: {
+  params: Promise<{ id: string }>;
+  searchParams: Promise<{ error?: string }>;
+}) {
   const { id } = await params;
+  const { error } = await searchParams;
 
   const [runResponse, repositoriesResponse] = await Promise.all([
     apiFetch(`/analysis-runs/${id}`),
@@ -2616,6 +2699,7 @@ export default async function AnalysisRunPage({ params }: { params: Promise<{ id
       <AssessmentReport
         assessment={assessment}
         analysisRunId={analysisRun.id}
+        viewerCanWrite={analysisRun.viewerCanWrite}
         commitSha={analysisRun.commitSha}
         evidence={analysisRun.evidence}
       />
@@ -2645,6 +2729,12 @@ export default async function AnalysisRunPage({ params }: { params: Promise<{ id
           <span className="font-mono text-xs">{analysisRun.commitSha.slice(0, 7)}</span>
         </p>
       </header>
+
+      {error && (
+        <div className="mt-6">
+          <ErrorBanner code={error} />
+        </div>
+      )}
 
       <div className="mt-10">
         {assessments.length === 0 ? (

@@ -122,6 +122,20 @@ per person **and** per repository, never per installation:
   (`ACCESS_CACHE_MS` in `apps/api/src/github/repository-access.ts`); a no is
   answered with the same 404 as an unknown id; no usable answer (outage, rate
   limit, 8 seconds of silence) is a 503. Neither is cached.
+- **Looking needs read access; acting needs write access.** Viewing,
+  analysing and explaining need read. Preparing a fix, running its
+  verification and opening its pull request need GitHub to answer `write` or
+  `admin` (which is also how it reports the maintain role). Those three
+  always ask GitHub, never the 2-minute cache, and answer a reader with a 403
+  that says why. The cached answer (`repository_access.can_write`) only
+  decides whether the web app shows a button or the reason there is none.
+- **The worker asks again before it writes.** The attempt's
+  `requested_by_user_id` records who asked. Immediately before each step that
+  writes to GitHub (commit objects, branch, pull request), the worker checks
+  that this person still has write access. A no ends the attempt as `REFUSED`
+  / `REQUESTER_NOT_PERMITTED`, no usable answer as `FAILED` /
+  `REQUESTER_ACCESS_UNCONFIRMED`; either way nothing further is written and
+  the reason is stored on the attempt.
 
 **Known limits.**
 
@@ -131,10 +145,14 @@ per person **and** per repository, never per installation:
 - The re-check looks the person up by login and refuses if GitHub resolves it
   to a different account id. Someone who renames their GitHub account is
   refused until they sign in again.
-- The check runs when an action is **started**. Work already queued for the
-  worker is not re-checked before it runs.
-- Patchwork asks only whether the person can read the repository. Someone
-  with read access can still have Patchwork open a pull request.
+- Only publishing is re-checked in the worker. A verification run that was
+  queued by someone who then lost write access still runs in the sandbox; it
+  writes nothing to GitHub.
+- The last check and the write it guards are two separate calls to GitHub, so
+  access removed in the moment between them is not seen. Access lost after
+  the branch was created but before the pull request leaves the branch behind.
+- A pull request attempt queued before migration 0010 has no record of who
+  asked, so it is refused and has to be asked for again.
 
 ### Credentials (generate, use, discard)
 

@@ -238,13 +238,14 @@ export async function getPullRequestAttemptsForPatchAttempt(
 
 export async function createPendingPullRequestAttempt(
   db: Database,
-  params: { patchAttemptId: string; verificationRunId: string },
+  params: { patchAttemptId: string; verificationRunId: string; requestedByUserId: string },
 ): Promise<PersistedPullRequestAttempt> {
   const [row] = await db
     .insert(schema.pullRequestAttempts)
     .values({
       patchAttemptId: params.patchAttemptId,
       verificationRunId: params.verificationRunId,
+      requestedByUserId: params.requestedByUserId,
       status: 'PENDING',
     })
     .returning();

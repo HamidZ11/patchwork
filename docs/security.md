@@ -62,7 +62,10 @@ model plus what's actually implemented today.
   runs `requireRepositoryAccess` (`apps/api/src/plugins/repository-access.ts`):
   GitHub must confirm the user's current permission, with a yes reused for at
   most 2 minutes. A no is a 404, no usable answer is a 503, and both fail
-  closed. A new `:id` route must add it. Known limits are listed in
+  closed. Routes that lead to a change in the repository pass `'write'`: they
+  need write access, always ask GitHub, and answer a reader with a 403. The
+  worker checks the requester's write access again immediately before each
+  GitHub write. A new `:id` route must add it. Known limits are listed in
   [docs/github-integration.md](github-integration.md).
 
 ### GitHub credentials

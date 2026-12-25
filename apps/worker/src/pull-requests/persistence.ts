@@ -21,7 +21,8 @@ interface PersistedPostconditionCheck {
  * github_installations, plus the linked verification_run and its steps.
  * No ownership filter here -- the same trust boundary as
  * getPatchAttemptForVerification: ownership was already enforced when the
- * PENDING row was created via the API route.
+ * PENDING row was created via the API route. That was then: run.ts asks
+ * GitHub about `requestedBy` again before each write.
  */
 export async function getPublishContext(
   db: Database,
@@ -53,6 +54,8 @@ export async function getPublishContext(
       providerChangeSourceUrl: schema.providerChanges.sourceUrl,
       providerChangeExternalId: schema.providerChanges.externalId,
       migrationRequirement: schema.ruleVersions.migrationRequirement,
+      requesterGithubUserId: schema.users.githubUserId,
+      requesterGithubLogin: schema.users.githubLogin,
     })
     .from(schema.pullRequestAttempts)
     .innerJoin(
@@ -91,6 +94,7 @@ export async function getPublishContext(
       schema.githubInstallations,
       eq(schema.repositories.installationId, schema.githubInstallations.id),
     )
+    .leftJoin(schema.users, eq(schema.pullRequestAttempts.requestedByUserId, schema.users.id))
     .where(eq(schema.pullRequestAttempts.id, pullRequestAttemptId))
     .limit(1);
 
@@ -136,6 +140,10 @@ export async function getPublishContext(
     providerChangeSourceUrl: row.providerChangeSourceUrl,
     providerChangeExternalId: row.providerChangeExternalId,
     migrationRequirement: row.migrationRequirement,
+    requestedBy:
+      row.requesterGithubUserId !== null && row.requesterGithubLogin !== null
+        ? { githubUserId: row.requesterGithubUserId, githubLogin: row.requesterGithubLogin }
+        : null,
   };
 }
 

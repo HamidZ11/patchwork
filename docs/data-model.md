@@ -60,7 +60,8 @@ in the database.
   **`ON DELETE CASCADE`**. Written only from GitHub's answer for that user's
   own token, and every user-scoped query goes through it. `confirmed_at` is
   when GitHub last confirmed access and backs the 2-minute reuse window; null
-  forces a check. Migration 0009 seeds rows for existing connectors with null.
+  forces a check. `can_write` is whether that answer included write access; it
+  decides only what the web app offers. Migration 0009 seeds rows for existing connectors with null.
   See [docs/github-integration.md](github-integration.md).
 
 ### Idempotency

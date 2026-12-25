@@ -130,6 +130,7 @@ describe('impact explanations (real database)', () => {
       fullName: 'octocat/hello-world',
       isPrivate: false,
       defaultBranch: 'main',
+      userCanWrite: true,
     };
     await upsertInstallationAndRepositories(db.db, {
       installation,

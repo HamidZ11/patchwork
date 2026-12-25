@@ -16,40 +16,67 @@ const RESOURCE_LABEL: Record<RepositoryResource, string> = {
   pullRequestAttempt: 'Pull request attempt',
 };
 
+declare module 'fastify' {
+  interface FastifyRequest {
+    /** Set by requireRepositoryAccess: whether GitHub's latest answer includes write access. */
+    canWriteRepository: boolean;
+  }
+}
+
 /** Builds a preHandler for a route whose `:id` names a record of the given kind. */
 export type RequireRepositoryAccess = (
   resource: RepositoryResource,
+  level?: 'read' | 'write',
 ) => (request: FastifyRequest, reply: FastifyReply) => Promise<void>;
 
 /**
  * Every route that opens or acts on a repository, or on anything derived
  * from one, runs this after `requireAuth`: GitHub must confirm the signed-in
- * user can access that repository now (see checkRepositoryAccess for the
- * short cache). A no is the same 404 as an unknown id, so nothing is
- * revealed; no usable answer from GitHub is a 503.
+ * user can access that repository now.
+ *
+ * 'read' is for viewing, analysing and explaining, and may reuse a yes from
+ * the short cache (see checkRepositoryAccess). 'write' is for anything that
+ * leads to a change in the repository -- preparing a fix, running its
+ * verification, opening its pull request -- and always asks GitHub.
+ *
+ * No access is the same 404 as an unknown id, so nothing is revealed. Read
+ * but not write is a 403 that says so. No usable answer is a 503.
  */
 export function createRequireRepositoryAccess(deps: {
   db: Database;
   githubClient: GitHubClient;
   githubAppAuth: GitHubAppAuth;
 }): RequireRepositoryAccess {
-  return (resource) => async (request, reply) => {
-    const { id } = request.params as { id: string };
-    const repositoryId = await repositoryIdOf(deps.db, resource, id);
-    const access = repositoryId
-      ? (await checkRepositoryAccess(deps, request.user!.id, [repositoryId])).get(repositoryId)
-      : 'denied';
+  return (resource, level = 'read') =>
+    async (request, reply) => {
+      const { id } = request.params as { id: string };
+      const repositoryId = await repositoryIdOf(deps.db, resource, id);
+      const access = repositoryId
+        ? (
+            await checkRepositoryAccess(deps, request.user!.id, [repositoryId], {
+              fresh: level === 'write',
+            })
+          ).get(repositoryId)
+        : 'denied';
 
-    if (access === 'unavailable') {
-      request.log.warn({ repositoryId }, 'refused access: GitHub did not confirm it');
-      return sendAccessUnavailable(reply);
-    }
-    if (access !== 'granted') {
-      return reply
-        .status(404)
-        .send({ error: 'Not Found', message: `${RESOURCE_LABEL[resource]} not found.` });
-    }
-  };
+      if (access === 'unavailable') {
+        request.log.warn({ repositoryId }, 'refused access: GitHub did not confirm it');
+        return sendAccessUnavailable(reply);
+      }
+      if (access !== 'write' && access !== 'read') {
+        return reply
+          .status(404)
+          .send({ error: 'Not Found', message: `${RESOURCE_LABEL[resource]} not found.` });
+      }
+      if (level === 'write' && access !== 'write') {
+        return reply.status(403).send({
+          error: 'Forbidden',
+          message:
+            'This needs write access to the repository on GitHub. You have read access, so you can view, analyse and explain it.',
+        });
+      }
+      request.canWriteRepository = access === 'write';
+    };
 }
 
 export function sendAccessUnavailable(reply: FastifyReply): FastifyReply {

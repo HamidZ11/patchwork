@@ -44,7 +44,7 @@ export function registerPullRequestAttemptsRoutes(
 ): void {
   app.post<{ Params: { id: string } }>(
     '/verification-runs/:id/pull-requests',
-    { preHandler: [requireAuth, deps.requireRepositoryAccess('verificationRun')] },
+    { preHandler: [requireAuth, deps.requireRepositoryAccess('verificationRun', 'write')] },
     async (request, reply) => {
       const verificationRun = await getVerificationRunForPublish(
         deps.db,
@@ -135,6 +135,7 @@ export function registerPullRequestAttemptsRoutes(
       const created = await createPendingPullRequestAttempt(deps.db, {
         patchAttemptId: verificationRun.patchAttemptId,
         verificationRunId: verificationRun.id,
+        requestedByUserId: request.user!.id,
       });
 
       return reply.status(201).send({

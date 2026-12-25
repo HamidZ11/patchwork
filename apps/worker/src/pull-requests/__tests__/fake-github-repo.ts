@@ -101,6 +101,12 @@ export function createFakeGitHubRepo(
         .filter((pr) => pr.headBranch === branch && pr.state === 'open')
         .map((pr) => ({ number: pr.number, url: pr.url, state: pr.state, merged: pr.merged })),
     getBotUserId: async () => 999999,
+    // Whoever asked can write, unless a test says otherwise. Test logins end
+    // in the account id they belong to; run.test.ts's 'requester' is 7.
+    getUserRepositoryPermission: async (_owner, _name, login) => ({
+      permission: 'write',
+      userId: login === 'requester' ? 7 : Number(login.replace(/^test-/, '')),
+    }),
     ...overrides,
   });
 

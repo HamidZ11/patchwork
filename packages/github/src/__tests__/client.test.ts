@@ -23,6 +23,7 @@ describe('listUserInstallationRepositories', () => {
         full_name: 'octocat/last-repo',
         private: true,
         default_branch: 'main',
+        permissions: { admin: false, push: true, pull: true },
       },
     ];
 
@@ -47,7 +48,10 @@ describe('listUserInstallationRepositories', () => {
       fullName: 'octocat/last-repo',
       isPrivate: true,
       defaultBranch: 'main',
+      userCanWrite: true,
     });
+    // No permissions in the answer is not a yes.
+    expect(repositories[0]?.userCanWrite).toBe(false);
   });
 
   it('does not paginate further when the first page is short', async () => {

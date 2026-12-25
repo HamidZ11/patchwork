@@ -341,7 +341,12 @@ describe('pull request attempt queue (real database)', () => {
       const { patchAttemptId, verificationRunId, userId } = await createVerificationRunChain();
       const [attempt] = await db.db
         .insert(schema.pullRequestAttempts)
-        .values({ patchAttemptId, verificationRunId, status: 'PENDING' })
+        .values({
+          patchAttemptId,
+          verificationRunId,
+          requestedByUserId: userId,
+          status: 'PENDING',
+        })
         .returning();
 
       const repo = createFakeGitHubRepo({
@@ -380,7 +385,12 @@ describe('pull request attempt queue (real database)', () => {
       const { patchAttemptId, verificationRunId, userId } = await createVerificationRunChain();
       const [attempt] = await db.db
         .insert(schema.pullRequestAttempts)
-        .values({ patchAttemptId, verificationRunId, status: 'PENDING' })
+        .values({
+          patchAttemptId,
+          verificationRunId,
+          requestedByUserId: userId,
+          status: 'PENDING',
+        })
         .returning();
 
       const repo = createFakeGitHubRepo({
@@ -419,7 +429,12 @@ describe('pull request attempt queue (real database)', () => {
 
       const [firstAttempt] = await db.db
         .insert(schema.pullRequestAttempts)
-        .values({ patchAttemptId, verificationRunId, status: 'PENDING' })
+        .values({
+          patchAttemptId,
+          verificationRunId,
+          requestedByUserId: userId,
+          status: 'PENDING',
+        })
         .returning();
       await processNextPendingPullRequestAttempt({
         db: db.db,
@@ -437,7 +452,12 @@ describe('pull request attempt queue (real database)', () => {
 
       const [secondAttempt] = await db.db
         .insert(schema.pullRequestAttempts)
-        .values({ patchAttemptId, verificationRunId, status: 'PENDING' })
+        .values({
+          patchAttemptId,
+          verificationRunId,
+          requestedByUserId: userId,
+          status: 'PENDING',
+        })
         .returning();
       await processNextPendingPullRequestAttempt({
         db: db.db,
@@ -456,6 +476,73 @@ describe('pull request attempt queue (real database)', () => {
       expect(completedSecond?.commitSha).toBe(completedFirst?.commitSha);
       expect(completedSecond?.githubPrNumber).toBe(completedFirst?.githubPrNumber);
       expect(repo.prs).toHaveLength(1);
+
+      await cleanup(userId);
+    });
+
+    it.each([
+      {
+        label: 'the requester lost write access while it was queued',
+        answer: async (login: string) => ({
+          permission: 'read',
+          userId: Number(login.replace(/^test-/, '')),
+        }),
+        status: 'REFUSED',
+        category: 'REQUESTER_NOT_PERMITTED',
+        reason: /does not have write access/,
+      },
+      {
+        label: 'GitHub is down',
+        answer: async () => {
+          throw new TypeError('fetch failed');
+        },
+        status: 'FAILED',
+        category: 'REQUESTER_ACCESS_UNCONFIRMED',
+        reason: /could not confirm/,
+      },
+    ])('publishes nothing and records why when $label', async (scenario) => {
+      const { patchAttemptId, verificationRunId, userId } = await createVerificationRunChain();
+      const [attempt] = await db.db
+        .insert(schema.pullRequestAttempts)
+        .values({
+          patchAttemptId,
+          verificationRunId,
+          requestedByUserId: userId,
+          status: 'PENDING',
+        })
+        .returning();
+      const repo = createFakeGitHubRepo(
+        {
+          defaultBranch: 'main',
+          defaultBranchSha: ANALYSED_SHA,
+          files: { 'src/billing.ts': BEFORE },
+        },
+        { getUserRepositoryPermission: (_owner, _name, login) => scenario.answer(login) },
+      );
+
+      await processNextPendingPullRequestAttempt({
+        db: db.db,
+        githubClient: repo.client,
+        githubAppAuth: fakeGitHubAppAuth(),
+        appSlug: 'patchwork-dev',
+        logger: pino({ level: 'silent' }),
+        workerId: 'test-worker',
+      });
+
+      const [updated] = await db.db
+        .select()
+        .from(schema.pullRequestAttempts)
+        .where(eq(schema.pullRequestAttempts.id, attempt!.id));
+      expect(updated).toMatchObject({
+        status: scenario.status,
+        failureCategory: scenario.category,
+        failureReason: expect.stringMatching(scenario.reason),
+        commitSha: null,
+        githubPrNumber: null,
+      });
+      expect(repo.blobs.size).toBe(0);
+      expect(repo.refs.size).toBe(1);
+      expect(repo.prs).toHaveLength(0);
 
       await cleanup(userId);
     });

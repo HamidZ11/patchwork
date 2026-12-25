@@ -138,6 +138,7 @@ export function registerImpactAssessmentsRoutes(
       return reply.send({
         analysisRun: {
           ...run,
+          viewerCanWrite: request.canWriteRepository,
           assessments: run.assessments.map((assessment) => ({
             ...assessment,
             remediationSupported:

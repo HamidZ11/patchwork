@@ -51,6 +51,8 @@ export interface GitHubRepository {
   fullName: string;
   isPrivate: boolean;
   defaultBranch: string;
+  /** Whether the user this was listed for can push to it, as GitHub reported it in the listing. */
+  userCanWrite: boolean;
 }
 
 export interface GitHubRepositoryPermission {
@@ -305,6 +307,7 @@ export function createGitHubClient(fetchImpl: typeof fetch = fetch): GitHubClien
           full_name: string;
           private: boolean;
           default_branch: string;
+          permissions?: { push?: boolean };
         }>;
       };
 
@@ -316,6 +319,7 @@ export function createGitHubClient(fetchImpl: typeof fetch = fetch): GitHubClien
           fullName: repo.full_name,
           isPrivate: repo.private,
           defaultBranch: repo.default_branch,
+          userCanWrite: repo.permissions?.push === true,
         });
       }
 

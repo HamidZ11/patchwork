@@ -293,6 +293,7 @@ describe('github install flow (real database)', () => {
       fullName: 'octocat/hello-world',
       isPrivate: false,
       defaultBranch: 'main',
+      userCanWrite: true,
     };
     const { cookie, userId, githubProfile } = await createAuthenticatedSessionCookie();
     const githubClient = githubAnsweringFor(githubProfile, [installationId], {
@@ -339,6 +340,7 @@ describe('github install flow (real database)', () => {
       fullName: 'acme-corp/widgets',
       isPrivate: true,
       defaultBranch: 'main',
+      userCanWrite: true,
     };
     const { cookie, userId, githubProfile } = await createAuthenticatedSessionCookie();
     const githubClient = githubAnsweringFor(githubProfile, [installationId], {
@@ -394,6 +396,7 @@ describe('github install flow (real database)', () => {
           fullName: 'victim-org/payments',
           isPrivate: true,
           defaultBranch: 'main',
+          userCanWrite: true,
         },
       ],
       exchangeOAuthCode: async () => 'attacker-user-token',

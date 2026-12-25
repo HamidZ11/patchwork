@@ -30,6 +30,7 @@ function createOrganization() {
     fullName: `acme/${name}`,
     isPrivate: true,
     defaultBranch: 'main',
+    userCanWrite: false,
   });
   const repositories = { widgets: repository('widgets'), payments: repository('payments') };
   const person = (login: string): GitHubUserProfile => ({
@@ -50,7 +51,9 @@ function createOrganization() {
 
   // The OAuth code and the user token are both just the person's login.
   const listedFor = (login: string) =>
-    Object.values(repositories).filter((repo) => access.get(login)?.[repo.name]);
+    Object.values(repositories)
+      .filter((repo) => access.get(login)?.[repo.name])
+      .map((repo) => ({ ...repo, userCanWrite: access.get(login)?.[repo.name] !== 'read' }));
   const client: GitHubClient = fakeGitHubClient({
     exchangeOAuthCode: async ({ code }) => code,
     getAuthenticatedUser: async (token) => people.find((p) => p.login === token)!,
@@ -443,6 +446,140 @@ describe('repository access follows GitHub (real database)', () => {
     expect(await listNames(cookie)).toEqual(['widgets']);
   });
 
+  describe('acting needs write access; looking needs only read', () => {
+    const WRITE_ROUTES = [
+      /\/impact-assessments\/[^/]+\/patch-attempts$/,
+      /\/patch-attempts\/[^/]+\/verification-runs$/,
+      /\/verification-runs\/[^/]+\/pull-requests$/,
+    ];
+    const isWrite = (route: { url: string }) => WRITE_ROUTES.some((p) => p.test(route.url));
+
+    /** Everything the three actions could have queued or stored for this person's runs. */
+    async function storedWork(person: GitHubUserProfile): Promise<number> {
+      const patches = await db.db
+        .select({ id: schema.patchAttempts.id })
+        .from(schema.patchAttempts)
+        .innerJoin(
+          schema.impactAssessments,
+          eq(schema.patchAttempts.impactAssessmentId, schema.impactAssessments.id),
+        )
+        .innerJoin(
+          schema.analysisRuns,
+          eq(schema.impactAssessments.analysisRunId, schema.analysisRuns.id),
+        )
+        .where(eq(schema.analysisRuns.triggeredByUserId, await userId(person)));
+      let count = patches.length;
+      for (const { id } of patches) {
+        count += (
+          await db.db
+            .select({ id: schema.verificationRuns.id })
+            .from(schema.verificationRuns)
+            .where(eq(schema.verificationRuns.patchAttemptId, id))
+        ).length;
+        count += (
+          await db.db
+            .select({ id: schema.pullRequestAttempts.id })
+            .from(schema.pullRequestAttempts)
+            .where(eq(schema.pullRequestAttempts.patchAttemptId, id))
+        ).length;
+      }
+      return count;
+    }
+
+    async function canWriteAccordingToReport(
+      routes: Awaited<ReturnType<typeof seedEveryRoute>>,
+      cookie: string,
+    ): Promise<unknown> {
+      const report = routes.find((route) => route.url.startsWith('/analysis-runs/'))!;
+      const response = await app.inject({ ...report, headers: { cookie } });
+      expect(response.statusCode).toBe(200);
+      return (response.json() as { analysisRun: { viewerCanWrite?: unknown } }).analysisRun
+        .viewerCanWrite;
+    }
+
+    it('a read-only member can look, analyse and explain, but every action is refused with the reason', async () => {
+      const cookie = await signIn(org.member);
+      const widgets = await seedEveryRoute('widgets', org.member);
+      const before = await storedWork(org.member);
+
+      for (const route of widgets.filter(isWrite)) {
+        const response = await app.inject({ ...route, headers: { cookie } });
+        expect([route.url, response.statusCode]).toEqual([route.url, 403]);
+        expect((response.json() as { message: string }).message).toMatch(/write access/i);
+      }
+      expect(await storedWork(org.member)).toBe(before);
+
+      const reading = await statusesOf(
+        widgets.filter((route) => !isWrite(route)),
+        cookie,
+      );
+      for (const [route, status] of Object.entries(reading)) {
+        // Some of these fail later for want of real evidence; none may be an access refusal.
+        expect([route, [403, 404, 503].includes(status)]).toEqual([route, false]);
+      }
+      expect(await canWriteAccordingToReport(widgets, cookie)).toBe(false);
+    });
+
+    it.each(['write', 'admin'] as const)('a member with %s access can act', async (permission) => {
+      org.access.set(org.member.login, { widgets: permission });
+      const cookie = await signIn(org.member);
+      const widgets = await seedEveryRoute('widgets', org.member);
+
+      // Already in flight, so "verify" answers with it instead of queueing a
+      // row the worker's own tests, on this same database, could claim.
+      const [prepare, verify, publish] = widgets.filter(isWrite);
+      await db.db.insert(schema.verificationRuns).values({
+        patchAttemptId: verify!.url.split('/')[2]!,
+        status: 'RUNNING',
+        leaseExpiresAt: new Date(Date.now() + 60_000),
+      });
+      const send = (route: typeof prepare) => app.inject({ ...route!, headers: { cookie } });
+      expect((await send(prepare)).statusCode).toBe(201);
+      expect((await send(verify)).statusCode).toBe(200);
+      // Past the access check: refused only because the seeded run did not pass.
+      expect((await send(publish)).statusCode).toBe(409);
+      expect(await canWriteAccordingToReport(widgets, cookie)).toBe(true);
+    });
+
+    it('losing write access stops actions at once, even while a recent yes is still cached', async () => {
+      org.access.set(org.member.login, { widgets: 'write' });
+      const cookie = await signIn(org.member);
+      const widgets = await seedEveryRoute('widgets', org.member);
+      expect(await canWriteAccordingToReport(widgets, cookie)).toBe(true);
+
+      org.access.set(org.member.login, { widgets: 'read' });
+      const actions = widgets.filter(isWrite);
+      expect(await statusesOf(actions, cookie)).toEqual(all(actions, 403));
+
+      // The refusal also corrects what the report says, so it stops offering the action.
+      expect(await canWriteAccordingToReport(widgets, cookie)).toBe(false);
+    });
+
+    it('losing all access while a yes is cached also ends viewing as soon as an action is refused', async () => {
+      org.access.set(org.member.login, { widgets: 'write' });
+      const cookie = await signIn(org.member);
+      const widgets = await seedEveryRoute('widgets', org.member);
+
+      org.access.set(org.member.login, {});
+      const actions = widgets.filter(isWrite);
+      expect(await statusesOf(actions, cookie)).toEqual(all(actions, 404));
+      expect(await statusesOf(widgets, cookie)).toEqual(all(widgets, 404));
+    });
+
+    it('refuses actions while GitHub is down, even when viewing still works from the cache', async () => {
+      org.access.set(org.member.login, { widgets: 'write' });
+      const cookie = await signIn(org.member);
+      const widgets = await seedEveryRoute('widgets', org.member);
+      const before = await storedWork(org.member);
+      org.outage.error = new TypeError('fetch failed');
+
+      const actions = widgets.filter(isWrite);
+      expect(await statusesOf(actions, cookie)).toEqual(all(actions, 503));
+      expect(await storedWork(org.member)).toBe(before);
+      expect(await canWriteAccordingToReport(widgets, cookie)).toBe(true);
+    });
+  });
+
   describe('what counts as a yes', () => {
     async function check(
       client: Partial<GitHubClient> = {},
@@ -464,8 +601,17 @@ describe('repository access follows GitHub (real database)', () => {
       },
     });
 
-    it('grants on a read permission for the same account', async () => {
-      expect(await check()).toBe('granted');
+    it.each([
+      ['read', 'read'],
+      ['write', 'write'],
+      ['admin', 'write'],
+      ['none', 'denied'],
+    ] as const)('GitHub answering %s for the same account means %s', async (permission, access) => {
+      expect(
+        await check({
+          getUserRepositoryPermission: async () => ({ permission, userId: org.member.id }),
+        }),
+      ).toBe(access);
     });
 
     it('denies when the login now belongs to a different GitHub account', async () => {

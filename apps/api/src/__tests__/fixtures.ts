@@ -92,6 +92,18 @@ export function fakeGitHubClient(overrides: Partial<GitHubClient> = {}): GitHubC
 }
 
 /**
+ * GitHub answering that whoever is asked about can write, for tests whose
+ * subject is what happens after the access check. Works for the
+ * `test-user-<github id>` logins the integration tests create.
+ */
+export const everyoneCanWrite: Pick<GitHubClient, 'getUserRepositoryPermission'> = {
+  getUserRepositoryPermission: async (_owner, _name, login) => ({
+    permission: 'write',
+    userId: Number(login.replace(/^test-user-/, '')),
+  }),
+};
+
+/**
  * A fakeGitHubClient whose downloadRepositoryArchive writes a real
  * .tar.gz built from `files` (see buildFixtureArchive) to whatever
  * destination path is requested -- exercises the real extraction/parsing

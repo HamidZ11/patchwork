@@ -1,14 +1,9 @@
-import { access, readdir, rm, writeFile } from 'node:fs/promises';
+import { access, mkdtemp, readdir, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { buildFixtureArchive, buildMaliciousTarGz } from '../../__tests__/build-fixture-archive.js';
 import { withExtractedArchive } from '../archive.js';
-
-async function tempDirCountUnder(prefix: string): Promise<number> {
-  const entries = await readdir(tmpdir());
-  return entries.filter((name) => name.startsWith(prefix)).length;
-}
 
 async function withArchivePath<T>(
   archive: Buffer,
@@ -43,35 +38,49 @@ describe('withExtractedArchive', () => {
     expect(result.truncated).toBe(false);
   });
 
-  it('cleans up its temp directory on success', async () => {
-    const before = await tempDirCountUnder('patchwork-archive-');
-    const archive = await buildFixtureArchive({ 'package.json': '{}' });
+  describe('temp directory cleanup', () => {
+    // Its own TMPDIR, so nothing another test file does at the same time is
+    // visible here, and anything left behind can only be this call's.
+    let ownTmp: string;
+    beforeEach(async () => {
+      ownTmp = await mkdtemp(join(tmpdir(), 'test-own-tmp-'));
+      vi.stubEnv('TMPDIR', ownTmp);
+    });
+    afterEach(async () => {
+      vi.unstubAllEnvs();
+      await rm(ownTmp, { recursive: true, force: true });
+    });
 
-    await withArchivePath(archive, (archivePath) => withExtractedArchive(archivePath, (r) => r));
+    const extractionDirs = async () =>
+      (await readdir(ownTmp)).filter((name) => name.startsWith('patchwork-archive-'));
 
-    // Polled, not a single point-in-time read: other test files run
-    // concurrently and legitimately create/remove their own
-    // patchwork-archive-* temp dirs via this same function (e.g.
-    // remediation/), so a single snapshot can race against another
-    // file's own in-flight cleanup. This still proves *this* call cleans
-    // up -- it just tolerates a brief window for unrelated concurrent
-    // activity to finish its own cleanup too.
-    await expect.poll(() => tempDirCountUnder('patchwork-archive-')).toBe(before);
-  });
-
-  it('cleans up its temp directory even when the handler throws', async () => {
-    const before = await tempDirCountUnder('patchwork-archive-');
-    const archive = await buildFixtureArchive({ 'package.json': '{}' });
-
-    await expect(
-      withArchivePath(archive, (archivePath) =>
-        withExtractedArchive(archivePath, () => {
+    it.each([
+      ['on success', () => {}, undefined],
+      [
+        'when the handler throws',
+        () => {
           throw new Error('handler failed');
-        }),
-      ),
-    ).rejects.toThrow('handler failed');
+        },
+        'handler failed',
+      ],
+    ])('removes it %s', async (_label, finish, expectedError) => {
+      const archive = await buildFixtureArchive({ 'package.json': '{}' });
+      let during: string[] = [];
 
-    await expect.poll(() => tempDirCountUnder('patchwork-archive-')).toBe(before);
+      const extraction = withArchivePath(archive, (archivePath) =>
+        withExtractedArchive(archivePath, async () => {
+          during = await extractionDirs();
+          finish();
+        }),
+      );
+      if (expectedError) await expect(extraction).rejects.toThrow(expectedError);
+      else await extraction;
+
+      // Seen while in use, so an empty result afterwards means removed, not
+      // "looked in the wrong place".
+      expect(during).toHaveLength(1);
+      expect(await extractionDirs()).toEqual([]);
+    });
   });
 
   it('does not extract a maliciously crafted path-traversal entry outside the temp directory', async () => {

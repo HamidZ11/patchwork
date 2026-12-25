@@ -56,6 +56,7 @@ export function buildApp(deps: AppDeps): FastifyInstance {
   });
 
   registerSessionPlugin(app, { db: deps.db.db });
+  app.decorateRequest('canWriteRepository', false);
   const requireRepositoryAccess = createRequireRepositoryAccess({
     db: deps.db.db,
     githubClient: deps.githubClient,

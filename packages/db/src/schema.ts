@@ -130,6 +130,9 @@ export const repositories = pgTable(
  * any time, so apps/api re-checks with GitHub before serving a repository.
  * confirmed_at is when GitHub last said yes, and lets a very recent yes be
  * reused; null means "never confirmed", which always forces a check.
+ * can_write is whether that last yes included write access. It decides only
+ * what the web app offers: every action that needs write access asks GitHub
+ * again, whatever is stored here.
  */
 export const repositoryAccess = pgTable(
   'repository_access',
@@ -141,6 +144,7 @@ export const repositoryAccess = pgTable(
       .notNull()
       .references(() => repositories.id, { onDelete: 'cascade' }),
     confirmedAt: timestamp('confirmed_at', { withTimezone: true }),
+    canWrite: boolean('can_write').notNull().default(false),
     createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
   },
   (table) => [primaryKey({ columns: [table.userId, table.repositoryId] })],
@@ -539,6 +543,11 @@ export const verificationSteps = pgTable('verification_steps', {
  * problems requiring different user action, never collapsed into one
  * generic "GitHub write failed."
  *
+ * requested_by_user_id is who asked for it. The worker asks GitHub whether
+ * that person still has write access immediately before each write, and
+ * publishes nothing without a yes. Nullable only because rows from before the
+ * column existed have no record of it; those are refused.
+ *
  * claimed_by/claimed_at/lease_expires_at: identical lease pattern to
  * verification_runs, so a worker crash mid-write can never leave a row
  * permanently RUNNING.
@@ -553,8 +562,11 @@ export const pullRequestAttempts = pgTable('pull_request_attempts', {
   verificationRunId: uuid('verification_run_id')
     .notNull()
     .references(() => verificationRuns.id, { onDelete: 'restrict' }),
+  requestedByUserId: uuid('requested_by_user_id').references(() => users.id, {
+    onDelete: 'set null',
+  }),
   status: text('status').notNull(), // PENDING | RUNNING | OPENED | REFUSED | FAILED
-  failureCategory: text('failure_category'), // STALE_BASE | POLICY_REFUSAL | GITHUB_PERMISSION_FAILURE | GITHUB_RULESET_FAILURE | BRANCH_COLLISION | PATCH_APPLICATION_FAILURE | GITHUB_API_FAILURE | RATE_LIMITED
+  failureCategory: text('failure_category'), // STALE_BASE | POLICY_REFUSAL | GITHUB_PERMISSION_FAILURE | GITHUB_RULESET_FAILURE | BRANCH_COLLISION | PATCH_APPLICATION_FAILURE | GITHUB_API_FAILURE | RATE_LIMITED | REQUESTER_NOT_PERMITTED | REQUESTER_ACCESS_UNCONFIRMED
   failureReason: text('failure_reason'),
   baseCommitSha: text('base_commit_sha'),
   branchName: text('branch_name'),

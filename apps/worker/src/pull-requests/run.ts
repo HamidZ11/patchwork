@@ -3,7 +3,7 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { withExtractedArchiveForVerification } from '@patchwork/archive';
-import type { GitHubAppAuth, GitHubClient } from '@patchwork/github';
+import { askRepositoryPermission, type GitHubAppAuth, type GitHubClient } from '@patchwork/github';
 import { resolveBotIdentity } from './bot-identity.js';
 import { classifyGitHubError } from './classify.js';
 import { deriveBranchName, deriveCommitMessage, derivePrBody, derivePrTitle } from './policy.js';
@@ -141,6 +141,62 @@ function reVerifyEligibility(
 }
 
 /**
+ * Null if GitHub confirms, now, that the person who asked for this pull
+ * request can write to the repository; otherwise the outcome to stop with.
+ * The API checked this when the request was queued, but any amount of time
+ * can pass before the worker gets here, so it is asked again immediately
+ * before each step that writes. Never cached.
+ */
+async function refuseUnlessRequesterCanWrite(
+  context: PublishContext,
+  deps: PublishDeps,
+  written: { branchName: string; commitSha: string } | null = null,
+): Promise<PublishOutcome | null> {
+  const stop = (outcome: PublishOutcome): PublishOutcome => ({ ...outcome, ...written });
+  const { requestedBy, repositoryFullName } = context;
+  if (requestedBy === null) {
+    return stop(
+      refused(
+        'REQUESTER_NOT_PERMITTED',
+        'there is no record of who asked for this pull request, so their write access could not be checked -- ask for it again',
+      ),
+    );
+  }
+
+  const permission = await askRepositoryPermission(
+    {
+      githubClient: deps.githubClient,
+      getInstallationToken: deps.githubAppAuth.getInstallationToken,
+    },
+    {
+      owner: context.repositoryOwner,
+      name: context.repositoryName,
+      githubInstallationId: context.githubInstallationId,
+      ...requestedBy,
+    },
+  );
+  switch (permission) {
+    case 'write':
+      return null;
+    case 'unavailable':
+      return stop(
+        failed(
+          'REQUESTER_ACCESS_UNCONFIRMED',
+          `GitHub could not confirm that @${requestedBy.githubLogin} still has write access to ${repositoryFullName}, so Patchwork did not open a pull request. Try again shortly.`,
+        ),
+      );
+    case 'read':
+    case 'denied':
+      return stop(
+        refused(
+          'REQUESTER_NOT_PERMITTED',
+          `GitHub says @${requestedBy.githubLogin}, who asked for this pull request, does not have write access to ${repositoryFullName}, so Patchwork did not open it.`,
+        ),
+      );
+  }
+}
+
+/**
  * Downloads the exact analysed snapshot, reconstructs each changed
  * file's final content from that snapshot plus the exact persisted diff
  * (never current mutable HEAD), and creates blobs/a tree/a commit object
@@ -205,6 +261,9 @@ async function buildNewCommit(
   } finally {
     await rm(downloadDir, { recursive: true, force: true });
   }
+
+  const refusal = await refuseUnlessRequesterCanWrite(context, deps);
+  if (refusal) return { kind: 'failed', outcome: refusal };
 
   try {
     const baseTreeSha = await deps.githubClient.getCommitTreeSha(
@@ -356,6 +415,9 @@ export async function publishPullRequest(
       commitSha = built.commitSha;
     }
 
+    const refusal = await refuseUnlessRequesterCanWrite(context, deps);
+    if (refusal) return refusal;
+
     try {
       await deps.githubClient.createBranchRef(
         context.repositoryOwner,
@@ -384,6 +446,9 @@ export async function publishPullRequest(
     if (existing) {
       return opened(branchName, commitSha, existing.number, existing.url);
     }
+
+    const refusal = await refuseUnlessRequesterCanWrite(context, deps, { branchName, commitSha });
+    if (refusal) return refusal;
 
     const created = await deps.githubClient.createPullRequest(
       context.repositoryOwner,

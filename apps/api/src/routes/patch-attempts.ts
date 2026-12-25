@@ -30,7 +30,7 @@ export function registerPatchAttemptsRoutes(
 ): void {
   app.post<{ Params: { id: string } }>(
     '/impact-assessments/:id/patch-attempts',
-    { preHandler: [requireAuth, deps.requireRepositoryAccess('impactAssessment')] },
+    { preHandler: [requireAuth, deps.requireRepositoryAccess('impactAssessment', 'write')] },
     async (request, reply) => {
       const assessment = await getImpactAssessmentForUser(
         deps.db,

@@ -10,7 +10,9 @@ import { upsertInstallationAndRepositories } from '../github/persistence.js';
 import { STRIPE_BASIL_INVOICE_SUBSCRIPTION_RULE } from '../analysis/impact/rules/stripe-basil-invoice-subscription.js';
 import { STRIPE_BASIL_RETRIEVE_UPCOMING_RULE } from '../analysis/impact/rules/stripe-basil-retrieve-upcoming.js';
 import {
+  everyoneCanWrite,
   fakeGitHubAppAuth,
+  fakeGitHubClient,
   fakeGitHubClientWithArchive,
   testAppDeps,
   uniqueGithubId,
@@ -140,6 +142,7 @@ describe('patch attempts (real database)', () => {
       fullName: 'octocat/hello-world',
       isPrivate: false,
       defaultBranch: 'main',
+      userCanWrite: true,
     };
 
     await upsertInstallationAndRepositories(db.db, {
@@ -162,6 +165,7 @@ describe('patch attempts (real database)', () => {
     files: Record<string, string>,
   ): Promise<{ app: ReturnType<typeof buildApp>; analysisRunId: string }> {
     const githubClient = fakeGitHubClientWithArchive(files, {
+      ...everyoneCanWrite,
       getBranchCommitSha: async () => 'a'.repeat(40),
     });
     const app = buildApp(testAppDeps({ db, githubClient, githubAppAuth: fakeGitHubAppAuth() }));
@@ -202,7 +206,7 @@ describe('patch attempts (real database)', () => {
   }
 
   it('returns 401 without a session', async () => {
-    const app = buildApp(testAppDeps({ db }));
+    const app = buildApp(testAppDeps({ db, githubClient: fakeGitHubClient(everyoneCanWrite) }));
     const response = await app.inject({
       method: 'POST',
       url: `/impact-assessments/${crypto.randomUUID()}/patch-attempts`,
@@ -224,7 +228,7 @@ describe('patch attempts (real database)', () => {
     );
 
     const { cookie: otherCookie, userId: otherUserId } = await createAuthenticatedUser();
-    const app = buildApp(testAppDeps({ db }));
+    const app = buildApp(testAppDeps({ db, githubClient: fakeGitHubClient(everyoneCanWrite) }));
     const response = await app.inject({
       method: 'POST',
       url: `/impact-assessments/${assessmentId}/patch-attempts`,
@@ -238,7 +242,7 @@ describe('patch attempts (real database)', () => {
 
   it('returns 404 for a nonexistent assessment', async () => {
     const { cookie, userId } = await createAuthenticatedUser();
-    const app = buildApp(testAppDeps({ db }));
+    const app = buildApp(testAppDeps({ db, githubClient: fakeGitHubClient(everyoneCanWrite) }));
     const response = await app.inject({
       method: 'POST',
       url: `/impact-assessments/${crypto.randomUUID()}/patch-attempts`,

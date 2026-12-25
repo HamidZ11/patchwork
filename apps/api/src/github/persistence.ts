@@ -87,10 +87,11 @@ export async function upsertInstallationAndRepositories(
           userId: params.connectedByUserId,
           repositoryId: repositoryRow.id,
           confirmedAt,
+          canWrite: repo.userCanWrite,
         })
         .onConflictDoUpdate({
           target: [schema.repositoryAccess.userId, schema.repositoryAccess.repositoryId],
-          set: { confirmedAt },
+          set: { confirmedAt, canWrite: repo.userCanWrite },
         });
     }
 

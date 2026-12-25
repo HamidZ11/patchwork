@@ -202,7 +202,7 @@ export function registerGitHubRoutes(app: FastifyInstance, deps: GitHubRoutesDep
       listed.map((repo) => repo.id),
     );
     if ([...access.values()].includes('unavailable')) return sendAccessUnavailable(reply);
-    const repositories = listed.filter((repo) => access.get(repo.id) === 'granted');
+    const repositories = listed.filter((repo) => access.get(repo.id) !== 'denied');
 
     const latestAnalysisByRepo = await getLatestAnalysisForRepositories(
       deps.db,

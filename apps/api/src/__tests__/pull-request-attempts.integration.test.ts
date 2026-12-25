@@ -10,7 +10,9 @@ import type { GitHubInstallationInfo, GitHubRepository } from '@patchwork/github
 import { upsertInstallationAndRepositories } from '../github/persistence.js';
 import { STRIPE_BASIL_INVOICE_SUBSCRIPTION_RULE } from '../analysis/impact/rules/stripe-basil-invoice-subscription.js';
 import {
+  everyoneCanWrite,
   fakeGitHubAppAuth,
+  fakeGitHubClient,
   fakeGitHubClientWithArchive,
   testAppDeps,
   uniqueGithubId,
@@ -109,6 +111,7 @@ describe('pull request attempts (real database)', () => {
       fullName: 'octocat/hello-world',
       isPrivate: false,
       defaultBranch: 'main',
+      userCanWrite: true,
     };
 
     await upsertInstallationAndRepositories(db.db, {
@@ -137,6 +140,7 @@ describe('pull request attempts (real database)', () => {
     changedFiles: string[];
   }> {
     const githubClient = fakeGitHubClientWithArchive(affectedFixtureFiles(), {
+      ...everyoneCanWrite,
       getBranchCommitSha: async () => 'a'.repeat(40),
     });
     const app = buildApp(testAppDeps({ db, githubClient, githubAppAuth: fakeGitHubAppAuth() }));
@@ -235,7 +239,7 @@ describe('pull request attempts (real database)', () => {
   }
 
   it('returns 401 without a session', async () => {
-    const app = buildApp(testAppDeps({ db }));
+    const app = buildApp(testAppDeps({ db, githubClient: fakeGitHubClient(everyoneCanWrite) }));
     const response = await app.inject({
       method: 'POST',
       url: `/verification-runs/${crypto.randomUUID()}/pull-requests`,
@@ -252,7 +256,7 @@ describe('pull request attempts (real database)', () => {
     });
 
     const { cookie: otherCookie, userId: otherUserId } = await createAuthenticatedUser();
-    const app = buildApp(testAppDeps({ db }));
+    const app = buildApp(testAppDeps({ db, githubClient: fakeGitHubClient(everyoneCanWrite) }));
     const response = await app.inject({
       method: 'POST',
       url: `/verification-runs/${verificationRunId}/pull-requests`,
@@ -273,7 +277,7 @@ describe('pull request attempts (real database)', () => {
       manifest: manifestFor(patchAttemptId, diff),
     });
 
-    const app = buildApp(testAppDeps({ db }));
+    const app = buildApp(testAppDeps({ db, githubClient: fakeGitHubClient(everyoneCanWrite) }));
     const response = await app.inject({
       method: 'POST',
       url: `/verification-runs/${verificationRunId}/pull-requests`,
@@ -292,7 +296,7 @@ describe('pull request attempts (real database)', () => {
       manifest: { version: 1, patch: { patchAttemptId, diffSha256: 'mismatched' } },
     });
 
-    const app = buildApp(testAppDeps({ db }));
+    const app = buildApp(testAppDeps({ db, githubClient: fakeGitHubClient(everyoneCanWrite) }));
     const response = await app.inject({
       method: 'POST',
       url: `/verification-runs/${verificationRunId}/pull-requests`,
@@ -311,7 +315,7 @@ describe('pull request attempts (real database)', () => {
       manifest: manifestFor(patchAttemptId, diff),
     });
 
-    const app = buildApp(testAppDeps({ db }));
+    const app = buildApp(testAppDeps({ db, githubClient: fakeGitHubClient(everyoneCanWrite) }));
     const response = await app.inject({
       method: 'POST',
       url: `/verification-runs/${verificationRunId}/pull-requests`,
@@ -328,6 +332,8 @@ describe('pull request attempts (real database)', () => {
       .where(eq(schema.pullRequestAttempts.id, body.pullRequestAttempt.id));
     expect(persisted?.patchAttemptId).toBe(patchAttemptId);
     expect(persisted?.verificationRunId).toBe(verificationRunId);
+    // The worker re-checks this person's access before it writes to GitHub.
+    expect(persisted?.requestedByUserId).toBe(userId);
 
     await cleanupUser(userId);
   });
@@ -340,7 +346,7 @@ describe('pull request attempts (real database)', () => {
       manifest: manifestFor(patchAttemptId, diff),
     });
 
-    const app = buildApp(testAppDeps({ db }));
+    const app = buildApp(testAppDeps({ db, githubClient: fakeGitHubClient(everyoneCanWrite) }));
     const first = await app.inject({
       method: 'POST',
       url: `/verification-runs/${verificationRunId}/pull-requests`,
@@ -391,6 +397,7 @@ describe('pull request attempts (real database)', () => {
         db,
         githubAppAuth: fakeGitHubAppAuth(),
         githubClient: fakeGitHubClientWithArchive(affectedFixtureFiles(), {
+          ...everyoneCanWrite,
           getPullRequest: async () => ({
             number: 7,
             url: 'https://github.com/octocat/hello-world/pull/7',
@@ -445,6 +452,7 @@ describe('pull request attempts (real database)', () => {
         db,
         githubAppAuth: fakeGitHubAppAuth(),
         githubClient: fakeGitHubClientWithArchive(affectedFixtureFiles(), {
+          ...everyoneCanWrite,
           getPullRequest: async () => ({
             number: 9,
             url: 'https://github.com/octocat/hello-world/pull/9',
@@ -629,7 +637,7 @@ describe('pull request attempts (real database)', () => {
       manifest: manifestFor(patchAttemptId, diff),
     });
 
-    const app = buildApp(testAppDeps({ db }));
+    const app = buildApp(testAppDeps({ db, githubClient: fakeGitHubClient(everyoneCanWrite) }));
     const createResponse = await app.inject({
       method: 'POST',
       url: `/verification-runs/${verificationRunId}/pull-requests`,

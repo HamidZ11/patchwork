@@ -9,7 +9,9 @@ import type { GitHubInstallationInfo, GitHubRepository } from '@patchwork/github
 import { upsertInstallationAndRepositories } from '../github/persistence.js';
 import { STRIPE_BASIL_INVOICE_SUBSCRIPTION_RULE } from '../analysis/impact/rules/stripe-basil-invoice-subscription.js';
 import {
+  everyoneCanWrite,
   fakeGitHubAppAuth,
+  fakeGitHubClient,
   fakeGitHubClientWithArchive,
   testAppDeps,
   uniqueGithubId,
@@ -108,6 +110,7 @@ describe('verification runs (real database)', () => {
       fullName: 'octocat/hello-world',
       isPrivate: false,
       defaultBranch: 'main',
+      userCanWrite: true,
     };
 
     await upsertInstallationAndRepositories(db.db, {
@@ -129,6 +132,7 @@ describe('verification runs (real database)', () => {
     repositoryId: string,
   ): Promise<{ app: ReturnType<typeof buildApp>; patchAttemptId: string; analysisRunId: string }> {
     const githubClient = fakeGitHubClientWithArchive(affectedFixtureFiles(), {
+      ...everyoneCanWrite,
       getBranchCommitSha: async () => 'a'.repeat(40),
     });
     const app = buildApp(testAppDeps({ db, githubClient, githubAppAuth: fakeGitHubAppAuth() }));
@@ -184,7 +188,7 @@ describe('verification runs (real database)', () => {
   }
 
   it('returns 401 without a session', async () => {
-    const app = buildApp(testAppDeps({ db }));
+    const app = buildApp(testAppDeps({ db, githubClient: fakeGitHubClient(everyoneCanWrite) }));
     const response = await app.inject({
       method: 'POST',
       url: `/patch-attempts/${crypto.randomUUID()}/verification-runs`,
@@ -198,7 +202,7 @@ describe('verification runs (real database)', () => {
     const { patchAttemptId } = await createGeneratedPatchAttempt(ownerCookie, repositoryId);
 
     const { cookie: otherCookie, userId: otherUserId } = await createAuthenticatedUser();
-    const app = buildApp(testAppDeps({ db }));
+    const app = buildApp(testAppDeps({ db, githubClient: fakeGitHubClient(everyoneCanWrite) }));
     const response = await app.inject({
       method: 'POST',
       url: `/patch-attempts/${patchAttemptId}/verification-runs`,
@@ -212,7 +216,7 @@ describe('verification runs (real database)', () => {
 
   it('returns 404 for a nonexistent patch attempt', async () => {
     const { cookie, userId } = await createAuthenticatedUser();
-    const app = buildApp(testAppDeps({ db }));
+    const app = buildApp(testAppDeps({ db, githubClient: fakeGitHubClient(everyoneCanWrite) }));
     const response = await app.inject({
       method: 'POST',
       url: `/patch-attempts/${crypto.randomUUID()}/verification-runs`,
@@ -616,7 +620,7 @@ describe('verification runs (real database)', () => {
       await seedRun(patchAttemptId, { status: 'PASSED' });
 
       const { cookie: otherCookie, userId: otherUserId } = await createAuthenticatedUser();
-      const app = buildApp(testAppDeps({ db }));
+      const app = buildApp(testAppDeps({ db, githubClient: fakeGitHubClient(everyoneCanWrite) }));
       const response = await app.inject({
         method: 'GET',
         url: `/analysis-runs/${analysisRunId}`,

@@ -1,0 +1,3 @@
+ALTER TABLE "pull_request_attempts" ADD COLUMN "requested_by_user_id" uuid;--> statement-breakpoint
+ALTER TABLE "repository_access" ADD COLUMN "can_write" boolean DEFAULT false NOT NULL;--> statement-breakpoint
+ALTER TABLE "pull_request_attempts" ADD CONSTRAINT "pull_request_attempts_requested_by_user_id_users_id_fk" FOREIGN KEY ("requested_by_user_id") REFERENCES "public"."users"("id") ON DELETE set null ON UPDATE no action;
