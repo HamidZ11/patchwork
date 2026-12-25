@@ -9,6 +9,9 @@
  * v0: snapshot/run creation only, no repository content read.
  * v1: adds archive acquisition + Stripe/TypeScript applicability evidence
  * collection (analysis/evidence.ts) -- a real behavior change, not
- * cosmetic. Bump manually when this logic meaningfully changes again.
+ * cosmetic.
+ * v2: a member counts as a match only on the exact Stripe type a rule names,
+ * so code that already uses the replacement field is no longer affected.
+ * Bump manually when this logic meaningfully changes again.
  */
-export const ANALYZER_VERSION = 'v1';
+export const ANALYZER_VERSION = 'v2';

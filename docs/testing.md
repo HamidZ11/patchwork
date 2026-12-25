@@ -131,8 +131,8 @@ api-version}.test.ts`): manifest/workspace discovery, declared-range vs.
 rule)`, so one rule's fixture matrix is sufficient to cover it.
 - **The impact benchmark is a CI-enforced safety gate, not just a manual
   report** (CURRENT): `apps/api/src/benchmark/__tests__/safety-gate.test.ts`
-  runs the full hand-labelled corpus (`apps/api/src/benchmark/cases/` — 44
-  control cases; 26 realistic cases under `cases/realistic/`, shaped like
+  runs the full hand-labelled corpus (`apps/api/src/benchmark/cases/` — 50
+  control cases; 27 realistic cases under `cases/realistic/`, shaped like
   ordinary production TypeScript rather than around the analyser's own
   capabilities, prioritizing the two rules whose predicates depend on the
   awaited-property/literal analysis path; 3 historical cases under
@@ -141,7 +141,8 @@ rule)`, so one rule's fixture matrix is sufficient to cover it.
   real Stripe migration -- the one corpus not authored by the analyser's
   own author at all) through the real production pipeline inside `pnpm
 test`, asserting `falseNotAffectedSafetyFailures === 0` and
-  `unsafeCertaintyCount === 0` across the combined corpus, plus dedicated
+  `unsafeCertaintyCount === 0` across the combined corpus, no false positives
+  and every labelled finding count and location, plus dedicated
   assertions that the realistic corpus alone is present, meaningfully
   sized, and meets that same bar, and that the historical corpus alone is
   present with zero false-`NOT_AFFECTED` failures -- the single most
@@ -231,7 +232,7 @@ separate from it (`apps/api/src/remediation/__tests__/`, not
 `apps/api/src/benchmark/`) — remediation success is never folded into the
 impact benchmark's precision/recall metrics, so "impact detected
 correctly" and "patch generated correctly" stay distinguishable numbers,
-never conflated into one. Two layers:
+never conflated into one. Three layers:
 
 - **`invoice-subscription-to-parent.test.ts`** — pure unit tests against
   the recipe's `transformFile`/`checkPostconditions` directly (no DB, no
@@ -245,6 +246,9 @@ never conflated into one. Two layers:
   ternary, nullish coalescing, object-literal value position, ...) that
   motivated the `?? null` correction — see
   [impact-analysis.md](impact-analysis.md#remediation).
+- **`round-trip.test.ts`** — analyse affected code, generate the patch, apply
+  its diff, analyse again: the result must not be `AFFECTED` and the patched
+  files must have no syntax errors.
 - **`generate.test.ts`** — the orchestration layer against a faked GitHub
   archive: precondition refusals (non-AFFECTED, unsupported rule, no
   findings, forbidden path) before any download happens, `FAILED` on

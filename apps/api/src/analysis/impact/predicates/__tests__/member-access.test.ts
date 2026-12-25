@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import type { ExtractedFile } from '../../../archive.js';
+import { STRIPE_BASIL_INVOICE_SUBSCRIPTION_RULE } from '../../rules/stripe-basil-invoice-subscription.js';
 import { scanForMemberAccess } from '../member-access.js';
 
 function file(path: string, content: string): ExtractedFile {
@@ -9,6 +10,7 @@ function file(path: string, content: string): ExtractedFile {
 function scan(files: ExtractedFile[]) {
   return scanForMemberAccess(files, {
     propertyName: 'retrieveUpcoming',
+    declaredOn: 'StripeInvoicesResource',
     matchedSymbol: 'stripe.invoices.retrieveUpcoming',
   });
 }
@@ -363,5 +365,62 @@ describe('scanForMemberAccess (retrieveUpcoming case)', () => {
     ]);
     expect(allMatches(results)).toHaveLength(0);
     expect(allAmbiguous(results)).toHaveLength(1);
+  });
+});
+
+describe('scanForMemberAccess (Invoice.subscription, and not its replacement)', () => {
+  function scanInvoice(bodyLines: string[]) {
+    return STRIPE_BASIL_INVOICE_SUBSCRIPTION_RULE.runPredicate([
+      file('package.json', '{}'),
+      file(
+        'src/billing.ts',
+        [
+          STRIPE_IMPORT,
+          "const stripe = new Stripe('sk_test');",
+          'async function run(id: string) {',
+          '  const invoice = await stripe.invoices.retrieve(id);',
+          ...bodyLines.map((line) => `  ${line}`),
+          '}',
+        ].join('\n'),
+      ),
+    ]);
+  }
+
+  it.each([
+    [
+      "the recipe's own output",
+      'return (invoice.parent?.subscription_details?.subscription ?? null);',
+    ],
+    ['a non-null read', 'return invoice.parent!.subscription_details!.subscription;'],
+    ['a destructure', 'const { subscription } = invoice.parent!.subscription_details!;'],
+  ])('does not match code that already reads the new field: %s', (_label, line) => {
+    const results = scanInvoice([line]);
+    expect(allMatches(results)).toEqual([]);
+    expect(allAmbiguous(results)).toEqual([]);
+  });
+
+  it('matches only the old field when one line reads both', () => {
+    const results = scanInvoice([
+      'return invoice.parent?.subscription_details?.subscription ?? invoice.subscription;',
+    ]);
+    expect(allMatches(results)).toHaveLength(1);
+  });
+
+  it("does not match a customer's own type that happens to share the stub's name", () => {
+    const results = scanInvoice([
+      'interface StripeInvoice { subscription: string }',
+      "const row: StripeInvoice = { subscription: 'sub_1' };",
+      'return row.subscription;',
+    ]);
+    expect(allMatches(results)).toEqual([]);
+  });
+
+  it('still matches the old field through a type that extends or narrows the Invoice', () => {
+    const results = scanInvoice([
+      'interface Tagged { tag: string }',
+      'const tagged = invoice as typeof invoice & Tagged;',
+      'return tagged.subscription;',
+    ]);
+    expect(allMatches(results).map((match) => match.line)).toEqual([7]);
   });
 });

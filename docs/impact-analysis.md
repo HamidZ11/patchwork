@@ -298,8 +298,9 @@ control-corpus score can never silently stand in for weaker real-world
 behavior:
 
 **Control corpus** (slice 4, `apps/api/src/benchmark/cases/*.ts`, ~11
-cases × 4 rules = 44 total) — each fixture shaped closely around one
-predicate/applicability behavior:
+cases × 4 rules, plus 6 for migrated and partly migrated invoices = 50
+total) — each fixture shaped closely around one predicate/applicability
+behavior:
 
 - **Positive** — direct usage, a same-file local alias, multiple usages in
   one file, a nested-workspace (monorepo) usage.
@@ -312,7 +313,7 @@ predicate/applicability behavior:
   (`DECLARED_ONLY`, no lockfile).
 
 **Realistic corpus** (slice 5, `apps/api/src/benchmark/cases/realistic/
-*.ts`, 26 total) — ordinary production TypeScript patterns, not shaped
+*.ts`, 27 total) — ordinary production TypeScript patterns, not shaped
 around the analyser's own capabilities; see "Realistic validation" below.
 
 **Historical corpus** (slice 6, `apps/api/src/benchmark/cases/
@@ -364,8 +365,8 @@ gate, not a claim that production false negatives will be zero.
 Run it: `pnpm benchmark` (human-readable) or `pnpm --filter @patchwork/api
 benchmark -- --json` (machine-readable). At the time of writing, all four
 rules score AFFECTED precision 1.00 / recall 1.00, 0 false `NOT_AFFECTED`
-safety failures, 0 unsafe certainty, and 0 over-abstentions across 73
-cases (44 control + 26 realistic + 3 historical) — see "Analyser changes
+safety failures, 0 unsafe certainty, and 0 over-abstentions across 80
+cases (50 control + 27 realistic + 3 historical) — see "Analyser changes
 driven by benchmark evidence", "Realistic validation", and "Historical
 validation" below for why that wasn't true on the first run of each
 corpus.
@@ -841,7 +842,8 @@ nullable steps), so `?? null` is what makes the rewritten expression
 produce the _identical_ observable value as the old field in every case —
 not just truthiness, but strict equality, `Object.is`, `switch`,
 serialization, and every other value-comparison context. An _originally_
-optional access (`X?.subscription`) is deliberately refused, not
+optional access (`X?.subscription`, or one inside a chain that starts
+further left, `holder?.X.subscription`) is deliberately refused, not
 rewritten: if the receiver itself is nullish, `X?.subscription` and
 `(X?.parent?.subscription_details?.subscription ?? null)` diverge (`
 undefined` vs. `null`) — a real semantic change the mechanism can't paper
@@ -853,12 +855,20 @@ reason ("destructures the property") rather than a generic "stale
 finding," so the distinction is visible to whoever reads the result, not
 just enforced silently.
 
+**One finding, one edit.** A finding carries a line and no column. If the
+findings in a file and its uses of the old field do not match one to one —
+two on a line, two findings for one use, a use no finding covers, one use
+nested in another — the whole patch is refused. So are writes and `delete`
+through a type assertion, and a rewrite that would start with `(` under a
+line with no semicolon, which JavaScript would read as a call.
+
 **Postcondition checks are not `docs/verification.md`'s "verification."**
 That document's "verification" means actually running install/typecheck/
 test in an isolated E2B sandbox — now **implemented** (see
 [verification.md](verification.md)), a separate concept from what's
 described here. What a `TransformationRecipe`'s `checkPostconditions`
-does is narrower and purely static: re-run the same real semantic engine
+does is narrower and purely static: read the patched file's real syntax
+errors under its real path, re-run the same real semantic engine
 to confirm the old pattern is gone and the replacement pattern is present
 at the expected location, assert only the expected file(s) changed, and
 assert the diff is bounded. No repository code is ever executed by this

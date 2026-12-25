@@ -1,24 +1,20 @@
 import ts from 'typescript';
 import type { ExtractedFile } from '../../archive.js';
-import { STRIPE_TYPE_STUB_PATH } from '../stripe-type-stub.js';
 import type { Finding } from '../types.js';
 import {
+  isDeclaredOnStubInterface,
   scanFilesWithVisitor,
   UNRESOLVABLE_TYPE_FLAGS,
   type PredicateScanResult,
 } from './engine.js';
 
-function isDeclaredInStub(symbol: ts.Symbol): boolean {
-  return (symbol.declarations ?? []).some(
-    (declaration) => declaration.getSourceFile().fileName === STRIPE_TYPE_STUB_PATH,
-  );
-}
-
 /**
  * Reusable predicate primitive: does source contain a
  * `PropertyAccessExpression` named `propertyName` whose object
  * expression's type resolves (via the real TypeChecker, against the
- * trusted stub) to a declaration in the stub? Covers direct access,
+ * trusted stub) to the member the stub declares on `declaredOn`? A
+ * same-named member of any other type, the stub's own included, is a
+ * confirmed non-match. Covers direct access,
  * same-file aliases, and bare references in one mechanism -- ordinary
  * type inference handles aliasing for free, no special-casing needed.
  * Confirmed non-matches (resolves to a distinguishable declaration
@@ -40,7 +36,7 @@ function isDeclaredInStub(symbol: ts.Symbol): boolean {
  */
 export function scanForMemberAccess(
   files: ExtractedFile[],
-  params: { propertyName: string; matchedSymbol: string },
+  params: { propertyName: string; declaredOn: string; matchedSymbol: string },
 ): Map<string, PredicateScanResult> {
   return scanFilesWithVisitor(
     files,
@@ -56,7 +52,7 @@ export function scanForMemberAccess(
 
           if (!symbol) {
             ambiguous.push({ sourceFile: sourceFile.fileName, line });
-          } else if (isDeclaredInStub(symbol)) {
+          } else if (isDeclaredOnStubInterface(symbol, params.declaredOn)) {
             matches.push({
               workspacePath,
               sourceFile: sourceFile.fileName,
@@ -80,7 +76,7 @@ export function scanForMemberAccess(
           const propertySymbol = checker.getPropertyOfType(sourceType, params.propertyName);
 
           if (propertySymbol) {
-            if (isDeclaredInStub(propertySymbol)) {
+            if (isDeclaredOnStubInterface(propertySymbol, params.declaredOn)) {
               matches.push({
                 workspacePath,
                 sourceFile: sourceFile.fileName,
@@ -88,7 +84,7 @@ export function scanForMemberAccess(
                 matchedSymbol: params.matchedSymbol,
               });
             }
-            // Resolves to a concrete, non-stub property -- confirmed
+            // Resolves to some other concrete property -- confirmed
             // non-match, same as the PropertyAccessExpression case.
           } else if ((sourceType.flags & UNRESOLVABLE_TYPE_FLAGS) !== 0) {
             // The source expression's type couldn't be resolved (dynamic

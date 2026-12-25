@@ -38,6 +38,7 @@ export const STRIPE_BASIL_RETRIEVE_UPCOMING_RULE: RuleDefinition = {
   runPredicate: (files) =>
     scanForMemberAccess(files, {
       propertyName: 'retrieveUpcoming',
+      declaredOn: 'StripeInvoicesResource',
       matchedSymbol: 'stripe.invoices.retrieveUpcoming',
     }),
 };

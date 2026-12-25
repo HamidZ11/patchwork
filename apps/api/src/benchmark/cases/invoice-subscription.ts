@@ -238,4 +238,155 @@ export const INVOICE_SUBSCRIPTION_CASES: BenchmarkCase[] = [
     expected: { status: 'UNCERTAIN' },
     notes: 'No lockfile at all -- applicability is genuinely UNKNOWN despite a confirmed match.',
   },
+
+  // --- ALREADY AND PARTLY MIGRATED, AND SHAPES THE FIX REFUSES ----------------
+  {
+    id: 'invoice-subscription-negative-already-migrated',
+    ruleExternalId: RULE_ID,
+    category: 'NEGATIVE',
+    corpus: 'control',
+    files: {
+      'package.json': packageJsonWithStripe('^18.0.0'),
+      'package-lock.json': packageLockWithStripe('18.2.0'),
+      'src/billing.ts': [
+        STRIPE_IMPORT,
+        "const stripe = new Stripe('sk_test');",
+        'async function run(id: string) {',
+        '  const invoice = await stripe.invoices.retrieve(id);',
+        '  return (invoice.parent?.subscription_details?.subscription ?? null);',
+        '}',
+      ].join('\n'),
+    },
+    expected: { status: 'NOT_AFFECTED', findingCount: 0 },
+    notes:
+      'Reads only the replacement field, in the exact text Patchwork writes. The old field is not used ' +
+      'anywhere, so flagging it would report our own fix as a problem.',
+  },
+  {
+    id: 'invoice-subscription-negative-already-migrated-destructured',
+    ruleExternalId: RULE_ID,
+    category: 'NEGATIVE',
+    corpus: 'control',
+    files: {
+      'package.json': packageJsonWithStripe('^18.0.0'),
+      'package-lock.json': packageLockWithStripe('18.2.0'),
+      'src/billing.ts': [
+        STRIPE_IMPORT,
+        "const stripe = new Stripe('sk_test');",
+        'async function run(id: string) {',
+        '  const invoice = await stripe.invoices.retrieve(id);',
+        '  const { subscription } = invoice.parent!.subscription_details!;',
+        '  return subscription;',
+        '}',
+      ].join('\n'),
+    },
+    expected: { status: 'NOT_AFFECTED', findingCount: 0 },
+    notes: 'The same replacement field taken by destructuring.',
+  },
+  {
+    id: 'invoice-subscription-positive-half-migrated-line',
+    ruleExternalId: RULE_ID,
+    category: 'POSITIVE',
+    corpus: 'control',
+    files: {
+      'package.json': packageJsonWithStripe('^18.0.0'),
+      'package-lock.json': packageLockWithStripe('18.2.0'),
+      'src/billing.ts': [
+        STRIPE_IMPORT,
+        "const stripe = new Stripe('sk_test');",
+        'async function run(id: string) {',
+        '  const invoice = await stripe.invoices.retrieve(id);',
+        '  return invoice.parent?.subscription_details?.subscription ?? invoice.subscription;',
+        '}',
+      ].join('\n'),
+    },
+    expected: {
+      status: 'AFFECTED',
+      findingCount: 1,
+      findingLocations: [{ sourceFile: 'src/billing.ts', line: 5 }],
+    },
+    notes:
+      'One line reads both fields. Only the fallback uses the removed one, so exactly one finding is ' +
+      'correct.',
+  },
+  {
+    id: 'invoice-subscription-positive-destructure-and-read-on-one-line',
+    ruleExternalId: RULE_ID,
+    category: 'POSITIVE',
+    corpus: 'control',
+    files: {
+      'package.json': packageJsonWithStripe('^18.0.0'),
+      'package-lock.json': packageLockWithStripe('18.2.0'),
+      'src/billing.ts': [
+        STRIPE_IMPORT,
+        "const stripe = new Stripe('sk_test');",
+        'async function run(id: string) {',
+        '  const invoice = await stripe.invoices.retrieve(id);',
+        '  const { subscription } = invoice; const again = invoice.subscription;',
+        '  return [subscription, again];',
+        '}',
+      ].join('\n'),
+    },
+    expected: {
+      status: 'AFFECTED',
+      findingCount: 2,
+      findingLocations: [{ sourceFile: 'src/billing.ts', line: 5 }],
+    },
+    notes: 'Two separate uses of the removed field that share a line, so two findings.',
+  },
+  {
+    id: 'invoice-subscription-positive-optional-chain-further-left',
+    ruleExternalId: RULE_ID,
+    category: 'POSITIVE',
+    corpus: 'control',
+    files: {
+      'package.json': packageJsonWithStripe('^18.0.0'),
+      'package-lock.json': packageLockWithStripe('18.2.0'),
+      'src/billing.ts': [
+        STRIPE_IMPORT,
+        "const stripe = new Stripe('sk_test');",
+        'async function run(id: string) {',
+        '  const invoice = await stripe.invoices.retrieve(id);',
+        '  const holder = id ? { invoice } : undefined;',
+        '  return holder?.invoice.subscription;',
+        '}',
+      ].join('\n'),
+    },
+    expected: {
+      status: 'AFFECTED',
+      findingCount: 1,
+      findingLocations: [{ sourceFile: 'src/billing.ts', line: 6 }],
+    },
+    notes:
+      'Affected, though the automatic fix refuses it: being affected and being safely fixable are ' +
+      'separate questions.',
+  },
+  {
+    id: 'invoice-subscription-positive-delete-and-cast-write',
+    ruleExternalId: RULE_ID,
+    category: 'POSITIVE',
+    corpus: 'control',
+    files: {
+      'package.json': packageJsonWithStripe('^18.0.0'),
+      'package-lock.json': packageLockWithStripe('18.2.0'),
+      'src/billing.ts': [
+        STRIPE_IMPORT,
+        "const stripe = new Stripe('sk_test');",
+        'async function run(id: string) {',
+        '  const invoice = await stripe.invoices.retrieve(id);',
+        '  delete invoice.subscription;',
+        '  (invoice.subscription as any) = id;',
+        '}',
+      ].join('\n'),
+    },
+    expected: {
+      status: 'AFFECTED',
+      findingCount: 2,
+      findingLocations: [
+        { sourceFile: 'src/billing.ts', line: 5 },
+        { sourceFile: 'src/billing.ts', line: 6 },
+      ],
+    },
+    notes: 'Neither line reads the value, but both name a field that no longer exists on the type.',
+  },
 ];

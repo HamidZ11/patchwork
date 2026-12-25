@@ -328,4 +328,30 @@ export const REALISTIC_INVOICE_SUBSCRIPTION_CASES: BenchmarkCase[] = [
       'Invoice object is fetched and used, but .subscription is genuinely never read anywhere in ' +
       'the project.',
   },
+  {
+    id: 'realistic-invoice-subscription-migrated-service',
+    ruleExternalId: RULE_ID,
+    category: 'NEGATIVE',
+    corpus: 'realistic',
+    files: {
+      'package.json': packageJsonWithStripe('^18.0.0'),
+      'package-lock.json': packageLockWithStripe('18.2.0'),
+      'src/services/invoiceService.ts': [
+        STRIPE_IMPORT,
+        'const stripe = new Stripe(process.env.STRIPE_SECRET_KEY as string);',
+        '',
+        'export async function getSubscriptionId(invoiceId: string): Promise<string | null> {',
+        '  const invoice = await stripe.invoices.retrieve(invoiceId);',
+        '  const details = invoice.parent?.subscription_details;',
+        '  if (!details) return null;',
+        '  return details.subscription;',
+        '}',
+      ].join('\n'),
+    },
+    expected: { status: 'NOT_AFFECTED', findingCount: 0 },
+    notes:
+      'Rule: Invoice.subscription removal. Not affected: a service a developer migrated by hand, ' +
+      'keeping subscription_details in a variable before reading it. The word subscription appears, ' +
+      'but never on the Invoice itself.',
+  },
 ];

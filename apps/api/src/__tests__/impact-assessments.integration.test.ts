@@ -522,6 +522,41 @@ describe('impact assessments (real database)', () => {
       await cleanupUser(userId);
     });
 
+    it('records which version of each rule produced the assessment', async () => {
+      const { cookie, userId } = await createAuthenticatedUser();
+      const { repositoryId } = await connectRepository(userId);
+      const { app, analysisRunId } = await triggerAnalysis(
+        cookie,
+        repositoryId,
+        affectedFixtureFiles(),
+      );
+      await app.inject({
+        method: 'POST',
+        url: `/analysis-runs/${analysisRunId}/impact-assessments`,
+        headers: { cookie },
+      });
+
+      const versions = await db.db
+        .select({
+          rule: schema.ruleVersions.predicateKind,
+          version: schema.ruleVersions.version,
+        })
+        .from(schema.impactAssessments)
+        .innerJoin(
+          schema.ruleVersions,
+          eq(schema.impactAssessments.ruleVersionId, schema.ruleVersions.id),
+        )
+        .where(eq(schema.impactAssessments.analysisRunId, analysisRunId));
+      expect(Object.fromEntries(versions.map(({ rule, version }) => [rule, version]))).toEqual({
+        stripe_invoices_retrieve_upcoming: 'v1',
+        stripe_invoice_subscription_property: 'v2',
+        stripe_subscription_schedule_iterations_param: 'v1',
+        stripe_issuing_authorization_status_reversed: 'v1',
+      });
+
+      await cleanupUser(userId);
+    });
+
     it('reports coverage: null (never an empty-but-valid workspace list) for a legacy row whose persisted coverage predates the current shape, without disturbing its status/reason/findings', async () => {
       const { cookie, userId } = await createAuthenticatedUser();
       const { repositoryId } = await connectRepository(userId);

@@ -18,6 +18,21 @@ export const TSCONFIG_BASENAME_PATTERN = /^tsconfig(\.[\w-]+)?\.json$/;
  */
 export const UNRESOLVABLE_TYPE_FLAGS = ts.TypeFlags.Any | ts.TypeFlags.Unknown;
 
+/**
+ * Is `symbol` the member the trusted stub declares on `interfaceName`?
+ * "Declared somewhere in the stub" is not enough: the stub declares both
+ * `StripeInvoice.subscription`, which was removed, and the
+ * `StripeInvoiceSubscriptionDetails.subscription` that replaced it.
+ */
+export function isDeclaredOnStubInterface(symbol: ts.Symbol, interfaceName: string): boolean {
+  return (symbol.declarations ?? []).some(
+    (declaration) =>
+      declaration.getSourceFile().fileName === STRIPE_TYPE_STUB_PATH &&
+      ts.isInterfaceDeclaration(declaration.parent) &&
+      declaration.parent.name.text === interfaceName,
+  );
+}
+
 export interface AmbiguousReference {
   sourceFile: string;
   line: number;

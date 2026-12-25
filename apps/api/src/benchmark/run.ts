@@ -43,8 +43,10 @@ function findingLocationsCorrect(
   benchmarkCase: BenchmarkCase,
   actualFindings: { sourceFile: string; line: number }[],
 ): boolean | null {
-  const expectedLocations = benchmarkCase.expected.findingLocations;
-  if (!expectedLocations) return null;
+  const { status, findingCount, findingLocations: expectedLocations } = benchmarkCase.expected;
+  if (status !== 'AFFECTED') return null;
+  if (findingCount !== undefined && actualFindings.length !== findingCount) return false;
+  if (!expectedLocations) return findingCount === undefined ? null : true;
 
   const actualSet = new Set(actualFindings.map((f) => `${f.sourceFile}:${f.line}`));
   const expectedSet = new Set(expectedLocations.map((f) => `${f.sourceFile}:${f.line}`));
