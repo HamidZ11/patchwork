@@ -42,9 +42,16 @@ model plus what's actually implemented today.
     leaked `state` value — not the HttpOnly cookie, which never left the
     legitimate browser — cannot complete the callback at all, since
     validation requires both to match.
-- `installation_id` returned from a GitHub installation callback is never
-  trusted directly — always independently re-verified via
-  `GET /app/installations/{id}` before any database write.
+- `installation_id` returned from a GitHub installation callback is
+  caller-supplied and is never trusted. An installation is connected only
+  after GitHub confirms, for a user access token freshly issued to the
+  person at the browser, that (a) the token belongs to the same GitHub
+  account as the Patchwork session and (b) `GET /user/installations` lists
+  that installation. The App-JWT lookup (`GET /app/installations/{id}`) is
+  not an authorization check: it succeeds for any installation of the App.
+  The user token is used for those two reads and discarded. See
+  [docs/github-integration.md](github-integration.md) for the flow and for
+  who GitHub counts as able to access an installation.
 - Auth/authorization enforcement lives in `apps/api/src/plugins/session.ts`
   (resolves `request.user` for every request) and a `requireAuth`
   preHandler applied per-route (`/auth/me`, `/github/install`,

@@ -1,7 +1,8 @@
-import type { FastifyInstance } from 'fastify';
+import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import type { Database } from '@patchwork/db';
 import type { GitHubAppAuth, GitHubClient } from '@patchwork/github';
-import { syncInstallation } from '../github/installations.js';
+import { getGitHubUserIdForUser } from '../auth/users.js';
+import { syncInstallation, userCanAccessInstallation } from '../github/installations.js';
 import {
   getRepositoriesForUser,
   upsertInstallationAndRepositories,
@@ -9,7 +10,12 @@ import {
 import { getLatestAnalysisForRepositories } from '../analysis/persistence.js';
 import { getImpactAssessmentsForAnalysisRuns } from '../analysis/impact-persistence.js';
 import type { CookiePolicy } from '../plugins/cookies.js';
-import { generateAndSetState, validateAndConsumeState } from '../plugins/oauth-state.js';
+import { beginInstallConfirmation } from '../plugins/install-confirmation.js';
+import {
+  generateAndSetState,
+  githubAuthorizeUrl,
+  validateAndConsumeState,
+} from '../plugins/oauth-state.js';
 import { requireAuth } from '../plugins/session.js';
 
 const INSTALL_STATE_COOKIE = 'gh_install_state';
@@ -19,8 +25,83 @@ export interface GitHubRoutesDeps {
   githubClient: GitHubClient;
   githubAppAuth: GitHubAppAuth;
   githubAppSlug: string;
+  githubClientId: string;
   cookiePolicy: CookiePolicy;
   webAppUrl: string;
+}
+
+export interface InstallConfirmationDeps {
+  db: Database;
+  githubClient: GitHubClient;
+  githubAppAuth: GitHubAppAuth;
+  githubClientId: string;
+  githubClientSecret: string;
+  webAppUrl: string;
+}
+
+/**
+ * Second and final leg of connecting an installation, run from the OAuth
+ * callback (routes/auth.ts) once GitHub has returned a fresh code for the
+ * person at the browser. Nothing is written unless GitHub confirms, for
+ * that person's own token, that they are the signed-in Patchwork user and
+ * can access this installation.
+ *
+ * The user access token exists only inside this function: it is used for the
+ * check and then goes out of scope. It is never persisted, never logged, and
+ * never sent anywhere but GitHub.
+ */
+export async function completeInstallConfirmation(
+  request: FastifyRequest,
+  reply: FastifyReply,
+  deps: InstallConfirmationDeps,
+  params: { installationId: number | null; code: string | undefined },
+): Promise<FastifyReply> {
+  const errorRedirect = (code: string) => reply.redirect(withError(deps.webAppUrl, code));
+
+  // The OAuth callback cannot sit behind requireAuth (it is also how a
+  // signed-out user signs in), so the session is enforced here instead.
+  if (!request.user || params.installationId === null || !params.code) {
+    return errorRedirect('install_failed');
+  }
+  const { installationId, code } = params;
+
+  try {
+    const sessionGitHubUserId = await getGitHubUserIdForUser(deps.db, request.user.id);
+    if (sessionGitHubUserId === null) return errorRedirect('install_failed');
+
+    const userAccessToken = await deps.githubClient.exchangeOAuthCode({
+      clientId: deps.githubClientId,
+      clientSecret: deps.githubClientSecret,
+      code,
+    });
+    const permitted = await userCanAccessInstallation(
+      { installationId, userAccessToken, expectedGitHubUserId: sessionGitHubUserId },
+      { client: deps.githubClient },
+    );
+    if (!permitted) {
+      request.log.warn(
+        { installationId, userId: request.user.id },
+        'refused to connect an installation GitHub does not confirm this user can access',
+      );
+      return errorRedirect('install_not_permitted');
+    }
+
+    const { installation, repositories } = await syncInstallation(installationId, {
+      client: deps.githubClient,
+      appAuth: deps.githubAppAuth,
+    });
+
+    await upsertInstallationAndRepositories(deps.db, {
+      installation,
+      repositories,
+      connectedByUserId: request.user.id,
+    });
+
+    return reply.redirect(new URL('/repositories', deps.webAppUrl).toString());
+  } catch (error) {
+    request.log.error({ err: error }, 'github install confirmation failed');
+    return errorRedirect('install_failed');
+  }
 }
 
 export function registerGitHubRoutes(app: FastifyInstance, deps: GitHubRoutesDeps): void {
@@ -52,29 +133,19 @@ export function registerGitHubRoutes(app: FastifyInstance, deps: GitHubRoutesDep
       if (!stateValid) return errorRedirect('install_state_invalid');
 
       const installationId = Number(request.query.installation_id);
-      if (!request.query.installation_id || Number.isNaN(installationId)) {
+      if (!request.query.installation_id || !Number.isSafeInteger(installationId)) {
         return errorRedirect('install_failed');
       }
 
-      try {
-        // installation_id from the query string is never trusted directly --
-        // syncInstallation independently re-verifies it against GitHub.
-        const { installation, repositories } = await syncInstallation(installationId, {
-          client: deps.githubClient,
-          appAuth: deps.githubAppAuth,
-        });
-
-        await upsertInstallationAndRepositories(deps.db, {
-          installation,
-          repositories,
-          connectedByUserId: request.user!.id, // requireAuth guarantees this
-        });
-
-        return reply.redirect(new URL('/repositories', deps.webAppUrl).toString());
-      } catch (error) {
-        request.log.error({ err: error }, 'github install callback failed');
-        return errorRedirect('install_failed');
-      }
+      // installation_id is whatever the caller put in the query string, and
+      // nothing GitHub sends to this URL proves who is asking: anyone signed
+      // in to Patchwork can request it with any id. So nothing is connected
+      // here. The browser is sent to GitHub to authorize as a user, and the
+      // installation is connected only if GitHub then confirms -- for that
+      // user's own token -- that they can access it. See
+      // completeInstallConfirmation above.
+      const confirmationState = beginInstallConfirmation(reply, installationId, deps.cookiePolicy);
+      return reply.redirect(githubAuthorizeUrl(deps.githubClientId, confirmationState));
     },
   );
 

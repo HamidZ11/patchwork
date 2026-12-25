@@ -86,6 +86,55 @@ describe('listInstallationRepositories', () => {
   });
 });
 
+describe('listUserInstallationIds', () => {
+  it("asks GitHub with the user's own token and returns the installation ids", async () => {
+    const requests: { url: string; authorization: string | undefined }[] = [];
+    const fetchImpl = (async (url: string | URL, init?: RequestInit) => {
+      const headers = init?.headers as Record<string, string> | undefined;
+      requests.push({ url: url.toString(), authorization: headers?.Authorization });
+      return jsonResponse({ total_count: 2, installations: [{ id: 11 }, { id: 22 }] });
+    }) as typeof fetch;
+
+    const client = createGitHubClient(fetchImpl);
+    const ids = await client.listUserInstallationIds('user-token');
+
+    expect(ids).toEqual([11, 22]);
+    expect(requests).toEqual([
+      {
+        url: 'https://api.github.com/user/installations?per_page=100&page=1',
+        authorization: 'Bearer user-token',
+      },
+    ]);
+  });
+
+  it('follows pagination until a short page is returned', async () => {
+    const requestedPages: number[] = [];
+    const fetchImpl = (async (url: string | URL) => {
+      const page = Number(new URL(url.toString()).searchParams.get('page'));
+      requestedPages.push(page);
+      const installations =
+        page === 1 ? Array.from({ length: 100 }, (_, i) => ({ id: i + 1 })) : [{ id: 999 }];
+      return jsonResponse({ total_count: 101, installations });
+    }) as typeof fetch;
+
+    const client = createGitHubClient(fetchImpl);
+    const ids = await client.listUserInstallationIds('user-token');
+
+    expect(requestedPages).toEqual([1, 2]);
+    expect(ids).toHaveLength(101);
+    expect(ids.at(-1)).toBe(999);
+  });
+
+  it('throws a GitHubApiError when GitHub rejects the token, rather than returning an empty list', async () => {
+    const fetchImpl = (async () => jsonResponse({}, false, 401)) as typeof fetch;
+    const client = createGitHubClient(fetchImpl);
+
+    await expect(client.listUserInstallationIds('bad-token')).rejects.toBeInstanceOf(
+      GitHubApiError,
+    );
+  });
+});
+
 describe('getInstallation', () => {
   it('maps GitHub account.type to our accountType union', async () => {
     const fetchImpl = (async () =>

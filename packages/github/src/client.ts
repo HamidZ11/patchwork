@@ -79,6 +79,14 @@ export interface GitHubClient {
   getAuthenticatedUser: (userAccessToken: string) => Promise<GitHubUserProfile>;
   getInstallation: (installationId: number, appToken: string) => Promise<GitHubInstallationInfo>;
   listInstallationRepositories: (installationToken: string) => Promise<GitHubRepository[]>;
+  /**
+   * The ids of every installation of this App that the user behind
+   * `userAccessToken` can access, as GitHub itself reports it for that
+   * token (`GET /user/installations`). This is the only call that ties an
+   * installation to a person: an App JWT can look up any installation of
+   * the App, whoever is asking.
+   */
+  listUserInstallationIds: (userAccessToken: string) => Promise<number[]>;
   getBranchCommitSha: (
     owner: string,
     name: string,
@@ -172,6 +180,8 @@ export interface GitHubClient {
 
 const MAX_REPOSITORY_PAGES = 50;
 const REPOSITORIES_PER_PAGE = 100;
+const MAX_USER_INSTALLATION_PAGES = 50;
+const USER_INSTALLATIONS_PER_PAGE = 100;
 
 function authHeaders(token: string): Record<string, string> {
   return {
@@ -285,6 +295,25 @@ export function createGitHubClient(fetchImpl: typeof fetch = fetch): GitHubClien
     }
 
     return repositories;
+  }
+
+  async function listUserInstallationIds(userAccessToken: string): Promise<number[]> {
+    const installationIds: number[] = [];
+
+    for (let page = 1; page <= MAX_USER_INSTALLATION_PAGES; page += 1) {
+      const response = await fetchImpl(
+        `https://api.github.com/user/installations?per_page=${USER_INSTALLATIONS_PER_PAGE}&page=${page}`,
+        { headers: authHeaders(userAccessToken) },
+      );
+      if (!response.ok) throw new GitHubApiError('list_user_installations_failed', response.status);
+
+      const data = (await response.json()) as { installations: Array<{ id: number }> };
+      for (const installation of data.installations) installationIds.push(installation.id);
+
+      if (data.installations.length < USER_INSTALLATIONS_PER_PAGE) break;
+    }
+
+    return installationIds;
   }
 
   async function getBranchCommitSha(
@@ -606,6 +635,7 @@ export function createGitHubClient(fetchImpl: typeof fetch = fetch): GitHubClien
     getAuthenticatedUser,
     getInstallation,
     listInstallationRepositories,
+    listUserInstallationIds,
     getBranchCommitSha,
     downloadRepositoryArchive,
     getCommitTreeSha,

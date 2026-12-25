@@ -20,8 +20,10 @@ and see the connected repository. See
   `GET /github/install` (session required) →
   `github.com/apps/<slug>/installations/new` →
   `GET /github/install/callback`. Establishes _which repositories_
-  Patchwork may operate on. Independent of which user is currently
-  authenticated beyond the session that initiated it.
+  Patchwork may operate on. The callback connects nothing by itself: it
+  sends the browser through one more user authorization, and the
+  installation is connected only if GitHub confirms the signed-in user can
+  access it (see "Installation ↔ user authorization" below).
 
 No separate traditional OAuth App exists or is needed — GitHub Apps fully
 support user-to-server OAuth for identity, so a second app type would have
@@ -65,13 +67,44 @@ the App's settings (step 7 below):
 
 The GitHub App installation flow (`/installations/new?state=...` →
 Setup URL callback) is protected by a single-use `state` value bound to the
-Patchwork session that initiated it (see docs/security.md). This proves the
-browser completing the callback is the same one authenticated with
-Patchwork; GitHub itself is the authority on whether that account/org had
-permission to install. The returned `installation_id` is never trusted
-directly — it is always independently re-verified via
-`GET /app/installations/{id}` (App-JWT-authenticated) before any database
-write.
+Patchwork session that initiated it (see docs/security.md). That only
+proves the browser completing the callback is the one that started the
+flow. It proves nothing about the `installation_id` in the query string,
+which the caller chooses: GitHub's own documentation warns that "bad
+actors can hit this URL with a spoofed `installation_id`". Looking the id
+up with the App JWT (`GET /app/installations/{id}`) does not help either,
+because that succeeds for every installation of the App, whoever is asking.
+
+So the Setup URL callback writes nothing. It stores the requested id in a
+short-lived cookie and redirects to `github.com/login/oauth/authorize`
+with a fresh `state`. GitHub returns to the App's callback URL
+(`GET /auth/github/callback`) with a code for the person at the browser,
+and only there is the installation connected, if all of these hold:
+
+1. the returned `state` matches the one issued for this confirmation, and
+   a Patchwork session is present;
+2. the user access token from that code belongs to the same GitHub account
+   as the Patchwork session (`GET /user`);
+3. `GET /user/installations`, called with that token, lists the
+   installation.
+
+Otherwise the browser is redirected with `error=install_not_permitted` and
+nothing is stored. The user access token is used for those two reads and
+discarded: never persisted, never logged. The App-JWT lookup still runs
+afterwards, as before, to fetch the installation's account and
+repositories.
+
+**What "can access" means.** GitHub lists an installation for a user who
+has explicit read, write or admin permission on at least one repository
+the installation covers: an owner, a collaborator, or a member of the
+organization with access to such a repository. It is not limited to
+organization owners or to whoever installed the App. Combined with "first
+connector wins" below, the first such person to connect an organization's
+installation becomes its only Patchwork user, and Patchwork then lists
+every repository the installation covers, not only the ones that person
+can read on GitHub. Narrowing that needs a per-user repository check
+(`GET /user/installations/{id}/repositories`) or a team model; neither
+exists yet.
 
 **Explicit limitation (org installations, "first connector wins")**: a
 `github_installations` row records `connected_by_user_id` — whichever
@@ -117,8 +150,10 @@ To run the connection flow against real GitHub, create a GitHub App once:
    not otherwise used by this slice).
 4. **Callback URL** (used by the user-authorization/login flow): add
    `http://localhost:3001/auth/github/callback`, and check **"Request user
-   authorization (OAuth) during installation"** is left **unchecked** — the
-   two flows are deliberately kept independent (see above).
+   authorization (OAuth) during installation"** is left **unchecked** —
+   Patchwork starts that authorization itself from the Setup URL callback
+   (see above). This must stay the **first** callback URL: the confirmation
+   step sends no `redirect_uri`, so GitHub returns to the first one listed.
 5. **Setup URL** (used by the installation flow): set to
    `http://localhost:3001/github/install/callback` and select **"Redirect
    on update"** too, so re-installs/permission updates also round-trip

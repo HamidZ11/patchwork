@@ -2,7 +2,26 @@ import { randomBytes, timingSafeEqual } from 'node:crypto';
 import type { FastifyReply, FastifyRequest } from 'fastify';
 import { clearCookie, getCookie, setCookie, type CookiePolicy } from './cookies.js';
 
-const STATE_MAX_AGE_SECONDS = 10 * 60; // 10 minutes
+export const STATE_MAX_AGE_SECONDS = 10 * 60; // 10 minutes
+
+/** Where the browser is sent to authorize as a GitHub user. No `redirect_uri`: GitHub then returns to the App's first registered callback URL, `/auth/github/callback`. */
+export function githubAuthorizeUrl(clientId: string, state: string): string {
+  const authorizeUrl = new URL('https://github.com/login/oauth/authorize');
+  authorizeUrl.searchParams.set('client_id', clientId);
+  authorizeUrl.searchParams.set('state', state);
+  return authorizeUrl.toString();
+}
+
+/** Constant-time comparison of a returned `state` against the value issued for it. Either one missing is a mismatch. */
+export function stateMatches(expected: string | undefined, provided: string | undefined): boolean {
+  if (!expected || !provided) return false;
+
+  const expectedBuf = Buffer.from(expected);
+  const providedBuf = Buffer.from(provided);
+  if (expectedBuf.length !== providedBuf.length) return false;
+
+  return timingSafeEqual(expectedBuf, providedBuf);
+}
 
 export function generateAndSetState(
   reply: FastifyReply,
@@ -29,11 +48,5 @@ export function validateAndConsumeState(
   const expected = getCookie(request, cookieName);
   clearCookie(reply, cookieName, policy);
 
-  if (!expected || !providedState) return false;
-
-  const expectedBuf = Buffer.from(expected);
-  const providedBuf = Buffer.from(providedState);
-  if (expectedBuf.length !== providedBuf.length) return false;
-
-  return timingSafeEqual(expectedBuf, providedBuf);
+  return stateMatches(expected, providedState);
 }

@@ -3,6 +3,8 @@ const ERROR_MESSAGES: Record<string, string> = {
   oauth_failed: 'Something went wrong signing in with GitHub. Please try again.',
   install_failed: 'Something went wrong connecting your GitHub account. Please try again.',
   install_state_invalid: 'That connection link expired or was already used. Please try again.',
+  install_not_permitted:
+    'GitHub did not confirm that your account can access that installation, so it was not connected.',
   install_pending_approval:
     'Your GitHub organization requires admin approval before Patchwork can access repositories. Ask an admin to approve the request.',
   analysis_failed: 'Something went wrong analysing that repository. Please try again.',

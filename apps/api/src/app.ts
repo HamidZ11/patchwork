@@ -61,6 +61,7 @@ export function buildApp(deps: AppDeps): FastifyInstance {
   registerAuthRoutes(app, {
     db: deps.db.db,
     githubClient: deps.githubClient,
+    githubAppAuth: deps.githubAppAuth,
     githubClientId: deps.githubClientId,
     githubClientSecret: deps.githubClientSecret,
     cookiePolicy: deps.cookiePolicy,
@@ -71,6 +72,7 @@ export function buildApp(deps: AppDeps): FastifyInstance {
     githubClient: deps.githubClient,
     githubAppAuth: deps.githubAppAuth,
     githubAppSlug: deps.githubAppSlug,
+    githubClientId: deps.githubClientId,
     cookiePolicy: deps.cookiePolicy,
     webAppUrl: deps.webAppUrl,
   });
