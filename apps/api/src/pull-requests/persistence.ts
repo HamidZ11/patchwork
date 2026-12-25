@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto';
 import { and, desc, eq, inArray, ne } from 'drizzle-orm';
 import { schema, type Database } from '@patchwork/db';
+import { repositoryAccessibleTo } from '../github/repository-access.js';
 
 const FORBIDDEN_PATH_PATTERNS: RegExp[] = [
   /(^|\/)package\.json$/,
@@ -33,8 +34,8 @@ interface VerificationManifestShape {
 }
 
 /**
- * Looks up a VerificationRun by id, scoped to installations the given
- * user connected -- same ownership-join pattern as
+ * Looks up a VerificationRun by id, scoped to repositories the given
+ * user can access -- same ownership-join pattern as
  * getPatchAttemptForUser, extended two hops further (verification_runs ->
  * patch_attempts). Returns null (never throws) if the run doesn't exist
  * or isn't owned by userId. Includes exactly what the publish-eligibility
@@ -85,10 +86,7 @@ export async function getVerificationRunForPublish(
       eq(schema.repositories.installationId, schema.githubInstallations.id),
     )
     .where(
-      and(
-        eq(schema.verificationRuns.id, verificationRunId),
-        eq(schema.githubInstallations.connectedByUserId, userId),
-      ),
+      and(eq(schema.verificationRuns.id, verificationRunId), repositoryAccessibleTo(db, userId)),
     )
     .limit(1);
 
@@ -308,7 +306,7 @@ export async function getPullRequestAttemptForUser(
     .where(
       and(
         eq(schema.pullRequestAttempts.id, pullRequestAttemptId),
-        eq(schema.githubInstallations.connectedByUserId, userId),
+        repositoryAccessibleTo(db, userId),
       ),
     )
     .limit(1);

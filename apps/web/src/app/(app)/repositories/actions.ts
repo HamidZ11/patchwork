@@ -25,6 +25,7 @@ export async function analyseRepository(repositoryId: string, returnTo: 'index' 
   const analyseResponse = await apiFetch(`/repositories/${encodedId}/analyses`, {
     method: 'POST',
   });
+  if (analyseResponse.status === 503) redirect(`${destination}?error=access_unconfirmed`);
   if (!analyseResponse.ok) {
     redirect(`${destination}?error=analysis_failed`);
   }

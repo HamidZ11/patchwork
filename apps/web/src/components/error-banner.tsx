@@ -7,6 +7,8 @@ const ERROR_MESSAGES: Record<string, string> = {
     'GitHub did not confirm that your account can access that installation, so it was not connected.',
   install_pending_approval:
     'Your GitHub organization requires admin approval before Patchwork can access repositories. Ask an admin to approve the request.',
+  access_unconfirmed:
+    'GitHub could not confirm your access to that repository just now, so nothing was started. Try again shortly.',
   analysis_failed: 'Something went wrong analysing that repository. Please try again.',
   impact_assessment_failed:
     'The repository was analysed, but checking Stripe impact failed. Try analysing again.',

@@ -297,7 +297,7 @@ describe('github install flow (real database)', () => {
     const { cookie, userId, githubProfile } = await createAuthenticatedSessionCookie();
     const githubClient = githubAnsweringFor(githubProfile, [installationId], {
       getInstallation: async () => installationInfo,
-      listInstallationRepositories: async () => [repository],
+      listUserInstallationRepositories: async () => [repository],
     });
     const app = buildApp(testAppDeps({ db, githubClient, githubAppAuth: fakeGitHubAppAuth() }));
 
@@ -343,7 +343,7 @@ describe('github install flow (real database)', () => {
     const { cookie, userId, githubProfile } = await createAuthenticatedSessionCookie();
     const githubClient = githubAnsweringFor(githubProfile, [installationId], {
       getInstallation: async () => installationInfo,
-      listInstallationRepositories: async () => [repository],
+      listUserInstallationRepositories: async () => [repository],
     });
     const app = buildApp(testAppDeps({ db, githubClient }));
 
@@ -386,7 +386,7 @@ describe('github install flow (real database)', () => {
         accountId: uniqueGithubId(),
         accountLogin: 'victim-org',
       }),
-      listInstallationRepositories: async () => [
+      listUserInstallationRepositories: async () => [
         {
           id: victimRepositoryId,
           owner: 'victim-org',
@@ -442,7 +442,7 @@ describe('github install flow (real database)', () => {
         accountId: githubProfile.id,
         accountLogin: githubProfile.login,
       }),
-      listInstallationRepositories: async () => [],
+      listUserInstallationRepositories: async () => [],
     });
     const app = buildApp(testAppDeps({ db, githubClient, githubClientId: 'the-client-id' }));
 
@@ -496,7 +496,7 @@ describe('github install flow (real database)', () => {
         accountId: someoneElse.id,
         accountLogin: someoneElse.login,
       }),
-      listInstallationRepositories: async () => [],
+      listUserInstallationRepositories: async () => [],
     });
     const app = buildApp(testAppDeps({ db, githubClient }));
 
@@ -525,7 +525,7 @@ describe('github install flow (real database)', () => {
         accountId: githubProfile.id,
         accountLogin: githubProfile.login,
       }),
-      listInstallationRepositories: async () => [],
+      listUserInstallationRepositories: async () => [],
     });
     const app = buildApp(testAppDeps({ db, githubClient }));
 

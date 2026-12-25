@@ -14,12 +14,14 @@ import {
   type ExplanationContext,
   type ExplanationModel,
 } from '../explanations/types.js';
+import type { RequireRepositoryAccess } from '../plugins/repository-access.js';
 import { requireAuth } from '../plugins/session.js';
 import { findRecipeForPredicateKind } from '../remediation/registry.js';
 
 export interface ExplanationsRoutesDeps {
   db: Database;
   explanationModel: ExplanationModel;
+  requireRepositoryAccess: RequireRepositoryAccess;
 }
 
 /**
@@ -99,7 +101,7 @@ export function registerExplanationsRoutes(
 ): void {
   app.post<{ Params: { id: string } }>(
     '/impact-assessments/:id/explanation',
-    { preHandler: requireAuth },
+    { preHandler: [requireAuth, deps.requireRepositoryAccess('impactAssessment')] },
     async (request, reply) => {
       const context = await explainableContext(deps, request.user!.id, request.params.id, reply);
       if (!context) return reply;
@@ -146,7 +148,7 @@ export function registerExplanationsRoutes(
    */
   app.post<{ Params: { id: string } }>(
     '/impact-assessments/:id/explanation/follow-ups',
-    { preHandler: requireAuth },
+    { preHandler: [requireAuth, deps.requireRepositoryAccess('impactAssessment')] },
     async (request, reply) => {
       const parsed = followUpRequestSchema.safeParse(request.body ?? {});
       if (!parsed.success) {

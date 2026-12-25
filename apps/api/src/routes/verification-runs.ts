@@ -1,11 +1,14 @@
 import type { FastifyInstance } from 'fastify';
 import { and, eq, inArray } from 'drizzle-orm';
 import { schema, type Database } from '@patchwork/db';
+import { repositoryAccessibleTo } from '../github/repository-access.js';
 import { getPatchAttemptForUser } from '../remediation/persistence.js';
+import type { RequireRepositoryAccess } from '../plugins/repository-access.js';
 import { requireAuth } from '../plugins/session.js';
 
 export interface VerificationRunsRoutesDeps {
   db: Database;
+  requireRepositoryAccess: RequireRepositoryAccess;
 }
 
 /**
@@ -26,7 +29,7 @@ export function registerVerificationRunsRoutes(
 ): void {
   app.post<{ Params: { id: string } }>(
     '/patch-attempts/:id/verification-runs',
-    { preHandler: requireAuth },
+    { preHandler: [requireAuth, deps.requireRepositoryAccess('patchAttempt')] },
     async (request, reply) => {
       const patchAttempt = await getPatchAttemptForUser(
         deps.db,
@@ -73,7 +76,7 @@ export function registerVerificationRunsRoutes(
 
   app.get<{ Params: { id: string } }>(
     '/verification-runs/:id',
-    { preHandler: requireAuth },
+    { preHandler: [requireAuth, deps.requireRepositoryAccess('verificationRun')] },
     async (request, reply) => {
       const [row] = await deps.db
         .select({
@@ -121,7 +124,7 @@ export function registerVerificationRunsRoutes(
         .where(
           and(
             eq(schema.verificationRuns.id, request.params.id),
-            eq(schema.githubInstallations.connectedByUserId, request.user!.id),
+            repositoryAccessibleTo(deps.db, request.user!.id),
           ),
         )
         .limit(1);

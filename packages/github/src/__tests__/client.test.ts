@@ -5,7 +5,7 @@ function jsonResponse(body: unknown, ok = true, status = 200): Response {
   return { ok, status, json: async () => body } as Response;
 }
 
-describe('listInstallationRepositories', () => {
+describe('listUserInstallationRepositories', () => {
   it('follows pagination until a short page is returned', async () => {
     const pageOne = Array.from({ length: 100 }, (_, i) => ({
       id: i,
@@ -29,13 +29,14 @@ describe('listInstallationRepositories', () => {
     const requestedPages: number[] = [];
     const fetchImpl = (async (url: string | URL) => {
       const parsed = new URL(url.toString());
+      expect(parsed.pathname).toBe('/user/installations/55/repositories');
       const page = Number(parsed.searchParams.get('page'));
       requestedPages.push(page);
       return jsonResponse({ repositories: page === 1 ? pageOne : pageTwo });
     }) as typeof fetch;
 
     const client = createGitHubClient(fetchImpl);
-    const repositories = await client.listInstallationRepositories('fake-token');
+    const repositories = await client.listUserInstallationRepositories(55, 'fake-token');
 
     expect(requestedPages).toEqual([1, 2]);
     expect(repositories).toHaveLength(101);
@@ -70,7 +71,7 @@ describe('listInstallationRepositories', () => {
     }) as typeof fetch;
 
     const client = createGitHubClient(countingFetch);
-    const repositories = await client.listInstallationRepositories('fake-token');
+    const repositories = await client.listUserInstallationRepositories(55, 'fake-token');
 
     expect(callCount).toBe(1);
     expect(repositories).toHaveLength(1);
@@ -80,7 +81,7 @@ describe('listInstallationRepositories', () => {
     const fetchImpl = (async () => jsonResponse({}, false, 401)) as typeof fetch;
     const client = createGitHubClient(fetchImpl);
 
-    await expect(client.listInstallationRepositories('bad-token')).rejects.toBeInstanceOf(
+    await expect(client.listUserInstallationRepositories(55, 'bad-token')).rejects.toBeInstanceOf(
       GitHubApiError,
     );
   });
@@ -132,6 +133,42 @@ describe('listUserInstallationIds', () => {
     await expect(client.listUserInstallationIds('bad-token')).rejects.toBeInstanceOf(
       GitHubApiError,
     );
+  });
+});
+
+describe('getUserRepositoryPermission', () => {
+  it('asks about the given login and returns the permission with the account id it is about', async () => {
+    const urls: string[] = [];
+    const fetchImpl = (async (url: string | URL) => {
+      urls.push(url.toString());
+      return jsonResponse({ permission: 'read', role_name: 'read', user: { id: 7 } });
+    }) as typeof fetch;
+
+    const permission = await createGitHubClient(fetchImpl).getUserRepositoryPermission(
+      'acme',
+      'widgets',
+      'octocat',
+      'installation-token',
+    );
+
+    expect(urls).toEqual([
+      'https://api.github.com/repos/acme/widgets/collaborators/octocat/permission',
+    ]);
+    expect(permission).toEqual({ permission: 'read', userId: 7 });
+  });
+
+  it('returns null for a 404, and throws for any other failure', async () => {
+    const answering = (status: number) =>
+      createGitHubClient(
+        (async () => new Response(JSON.stringify({ message: 'nope' }), { status })) as typeof fetch,
+      );
+
+    await expect(
+      answering(404).getUserRepositoryPermission('acme', 'widgets', 'octocat', 't'),
+    ).resolves.toBeNull();
+    await expect(
+      answering(503).getUserRepositoryPermission('acme', 'widgets', 'octocat', 't'),
+    ).rejects.toMatchObject({ status: 503, details: 'nope' });
   });
 });
 

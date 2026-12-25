@@ -64,6 +64,13 @@
       "when": 1788607444160,
       "tag": "0008_past_franklin_richards",
       "breakpoints": true
+    },
+    {
+      "idx": 9,
+      "version": "7",
+      "when": 1798220206425,
+      "tag": "0009_dry_meteorite",
+      "breakpoints": true
     }
   ]
 }

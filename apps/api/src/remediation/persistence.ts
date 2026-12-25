@@ -1,5 +1,6 @@
 import { and, desc, eq, inArray } from 'drizzle-orm';
 import { schema, type Database } from '@patchwork/db';
+import { repositoryAccessibleTo } from '../github/repository-access.js';
 import type { GeneratePatchAttemptResult } from './types.js';
 
 export interface PersistedPatchAttempt {
@@ -83,8 +84,8 @@ export interface PatchAttemptOwnershipRow {
 }
 
 /**
- * Looks up a PatchAttempt by id, scoped to installations the given user
- * connected -- same ownership-join pattern as getImpactAssessmentForUser,
+ * Looks up a PatchAttempt by id, scoped to repositories the given user
+ * can access -- same ownership-join pattern as getImpactAssessmentForUser,
  * extended one hop further (patch_attempts -> impact_assessments).
  * Returns null (never throws) if the attempt doesn't exist or isn't
  * owned by userId -- never leaks a patch attempt id's existence to a
@@ -118,12 +119,7 @@ export async function getPatchAttemptForUser(
       schema.githubInstallations,
       eq(schema.repositories.installationId, schema.githubInstallations.id),
     )
-    .where(
-      and(
-        eq(schema.patchAttempts.id, patchAttemptId),
-        eq(schema.githubInstallations.connectedByUserId, userId),
-      ),
-    )
+    .where(and(eq(schema.patchAttempts.id, patchAttemptId), repositoryAccessibleTo(db, userId)))
     .limit(1);
 
   return row ?? null;

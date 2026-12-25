@@ -7,6 +7,7 @@ import type {
 
 export interface InstallationSyncResult {
   installation: GitHubInstallationInfo;
+  /** Only those the user behind the token can access, not everything the installation covers. */
   repositories: GitHubRepository[];
 }
 
@@ -20,8 +21,7 @@ export interface InstallationSyncResult {
  *      to GitHub as someone else would be vouching for the wrong person;
  *   2. the installation must be in the list GitHub returns for that token.
  *
- * The token is used for these two reads and goes out of scope with the
- * caller. It is never returned, persisted or logged.
+ * The token goes out of scope with the caller. It is never returned, persisted or logged.
  */
 export async function userCanAccessInstallation(
   params: { installationId: number; userAccessToken: string; expectedGitHubUserId: number },
@@ -37,21 +37,22 @@ export async function userCanAccessInstallation(
 }
 
 /**
- * Checks an installation exists for this App and fetches the repositories it
- * currently has access to. This proves nothing about WHO may connect it --
- * an App JWT can look up any installation of the App -- so callers must have
- * already established that with `userCanAccessInstallation`. Orchestration
- * only — no DB access, no HTTP request/response shaping.
+ * Fetches an installation's account details and the repositories in it that
+ * this user can access. Callers must already know GitHub lists the
+ * installation for this user: the App-JWT lookup here succeeds for any
+ * installation of the App. Orchestration only — no DB access, no HTTP
+ * request/response shaping.
  */
 export async function syncInstallation(
-  installationId: number,
+  params: { installationId: number; userAccessToken: string },
   deps: { client: GitHubClient; appAuth: GitHubAppAuth },
 ): Promise<InstallationSyncResult> {
   const appToken = await deps.appAuth.getAppToken();
-  const installation = await deps.client.getInstallation(installationId, appToken);
-
-  const installationToken = await deps.appAuth.getInstallationToken(installationId);
-  const repositories = await deps.client.listInstallationRepositories(installationToken);
+  const installation = await deps.client.getInstallation(params.installationId, appToken);
+  const repositories = await deps.client.listUserInstallationRepositories(
+    params.installationId,
+    params.userAccessToken,
+  );
 
   return { installation, repositories };
 }

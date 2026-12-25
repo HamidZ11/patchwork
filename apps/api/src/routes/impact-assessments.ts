@@ -9,6 +9,7 @@ import {
   upsertProviderChangeAndRuleVersion,
 } from '../analysis/impact-persistence.js';
 import { getPullRequestAttemptsForPatchAttempts } from '../pull-requests/persistence.js';
+import type { RequireRepositoryAccess } from '../plugins/repository-access.js';
 import { requireAuth } from '../plugins/session.js';
 import { getPatchAttemptsForAssessments } from '../remediation/persistence.js';
 import { findRecipeForPredicateKind } from '../remediation/registry.js';
@@ -18,6 +19,7 @@ export interface ImpactAssessmentsRoutesDeps {
   db: Database;
   githubClient: GitHubClient;
   githubAppAuth: GitHubAppAuth;
+  requireRepositoryAccess: RequireRepositoryAccess;
 }
 
 /**
@@ -34,7 +36,7 @@ export function registerImpactAssessmentsRoutes(
 ): void {
   app.post<{ Params: { id: string } }>(
     '/analysis-runs/:id/impact-assessments',
-    { preHandler: requireAuth },
+    { preHandler: [requireAuth, deps.requireRepositoryAccess('analysisRun')] },
     async (request, reply) => {
       const run = await getAnalysisRunForUser(deps.db, request.user!.id, request.params.id);
       if (!run) {
@@ -110,7 +112,7 @@ export function registerImpactAssessmentsRoutes(
    */
   app.get<{ Params: { id: string } }>(
     '/analysis-runs/:id',
-    { preHandler: requireAuth },
+    { preHandler: [requireAuth, deps.requireRepositoryAccess('analysisRun')] },
     async (request, reply) => {
       const run = await getAnalysisRunDetail(deps.db, request.user!.id, request.params.id);
       if (!run) {

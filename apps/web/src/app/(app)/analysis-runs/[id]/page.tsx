@@ -12,6 +12,7 @@ import {
   type FollowUpTurn,
   type SupportingFact,
 } from './explain-assessment';
+import { AccessUnconfirmed } from '@/components/access-unconfirmed';
 import { buttonVariantClassName } from '@/components/button-styles';
 import { AssessmentSelector, type AssessmentTab } from './assessment-selector';
 import { buildRepositoryIndex } from '../../repositories/repository-index';
@@ -2568,6 +2569,7 @@ export default async function AnalysisRunPage({ params }: { params: Promise<{ id
     apiFetch('/repositories'),
   ]);
   if (runResponse.status === 404) notFound();
+  if (runResponse.status === 503) return <AccessUnconfirmed />;
   if (!runResponse.ok) {
     throw new Error(`Failed to load analysis run (${runResponse.status})`);
   }

@@ -42,8 +42,11 @@ export function fakeGitHubClient(overrides: Partial<GitHubClient> = {}): GitHubC
     getInstallation: async () => {
       throw new Error('getInstallation not stubbed for this test');
     },
-    listInstallationRepositories: async () => {
-      throw new Error('listInstallationRepositories not stubbed for this test');
+    listUserInstallationRepositories: async () => {
+      throw new Error('listUserInstallationRepositories not stubbed for this test');
+    },
+    getUserRepositoryPermission: async () => {
+      throw new Error('getUserRepositoryPermission not stubbed for this test');
     },
     listUserInstallationIds: async () => {
       throw new Error('listUserInstallationIds not stubbed for this test');

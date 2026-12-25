@@ -10,12 +10,14 @@ import {
   getVerificationRunForPublish,
   isActiveStatus,
 } from '../pull-requests/persistence.js';
+import type { RequireRepositoryAccess } from '../plugins/repository-access.js';
 import { requireAuth } from '../plugins/session.js';
 
 export interface PullRequestAttemptsRoutesDeps {
   db: Database;
   githubClient: GitHubClient;
   githubAppAuth: GitHubAppAuth;
+  requireRepositoryAccess: RequireRepositoryAccess;
 }
 
 /**
@@ -42,7 +44,7 @@ export function registerPullRequestAttemptsRoutes(
 ): void {
   app.post<{ Params: { id: string } }>(
     '/verification-runs/:id/pull-requests',
-    { preHandler: requireAuth },
+    { preHandler: [requireAuth, deps.requireRepositoryAccess('verificationRun')] },
     async (request, reply) => {
       const verificationRun = await getVerificationRunForPublish(
         deps.db,
@@ -147,7 +149,7 @@ export function registerPullRequestAttemptsRoutes(
 
   app.get<{ Params: { id: string } }>(
     '/pull-request-attempts/:id',
-    { preHandler: requireAuth },
+    { preHandler: [requireAuth, deps.requireRepositoryAccess('pullRequestAttempt')] },
     async (request, reply) => {
       const attempt = await getPullRequestAttemptForUser(
         deps.db,

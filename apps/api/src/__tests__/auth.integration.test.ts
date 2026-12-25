@@ -69,8 +69,9 @@ describe('GET /auth/github/callback (real database)', () => {
     const githubClient = fakeGitHubClient({
       exchangeOAuthCode: async () => 'fake-user-token',
       getAuthenticatedUser: async () => ({ id: githubUserId, login: 'octocat', avatarUrl: null }),
-      // listUserInstallationIds is left unstubbed: taking the confirmation
-      // path by mistake would throw and fail the sign-in below.
+      // GitHub lists no installation for this user, so the pending one could
+      // only be connected by trusting the leftover cookie.
+      listUserInstallationIds: async () => [],
     });
     const app = buildApp(testAppDeps({ db, githubClient, webAppUrl: 'http://localhost:3000' }));
 

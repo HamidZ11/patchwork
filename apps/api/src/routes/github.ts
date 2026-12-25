@@ -3,6 +3,7 @@ import type { Database } from '@patchwork/db';
 import type { GitHubAppAuth, GitHubClient } from '@patchwork/github';
 import { getGitHubUserIdForUser } from '../auth/users.js';
 import { syncInstallation, userCanAccessInstallation } from '../github/installations.js';
+import { checkRepositoryAccess } from '../github/repository-access.js';
 import {
   getRepositoriesForUser,
   upsertInstallationAndRepositories,
@@ -16,6 +17,7 @@ import {
   githubAuthorizeUrl,
   validateAndConsumeState,
 } from '../plugins/oauth-state.js';
+import { sendAccessUnavailable } from '../plugins/repository-access.js';
 import { requireAuth } from '../plugins/session.js';
 
 const INSTALL_STATE_COOKIE = 'gh_install_state';
@@ -37,6 +39,51 @@ export interface InstallConfirmationDeps {
   githubClientId: string;
   githubClientSecret: string;
   webAppUrl: string;
+}
+
+async function connectInstallation(
+  deps: Pick<InstallConfirmationDeps, 'db' | 'githubClient' | 'githubAppAuth'>,
+  params: { installationId: number; userAccessToken: string; userId: string },
+): Promise<void> {
+  const { installation, repositories } = await syncInstallation(params, {
+    client: deps.githubClient,
+    appAuth: deps.githubAppAuth,
+  });
+  await upsertInstallationAndRepositories(deps.db, {
+    installation,
+    repositories,
+    connectedByUserId: params.userId,
+  });
+}
+
+/**
+ * Run on every sign-in, with the token that sign-in just produced: connects
+ * the user to each installation GitHub lists for them. This is how someone
+ * who arrives after an installation is connected gets in. The install flow
+ * cannot be relied on for that, because GitHub only sends the browser back
+ * when an existing installation is changed, not when it is just viewed.
+ *
+ * Best effort: signing in must not depend on it. Whatever could not be
+ * refreshed keeps its old access rows, which are still re-checked with
+ * GitHub on every use.
+ */
+export async function refreshInstallationsForUser(
+  request: FastifyRequest,
+  deps: Pick<InstallConfirmationDeps, 'db' | 'githubClient' | 'githubAppAuth'>,
+  params: { userAccessToken: string; userId: string },
+): Promise<void> {
+  try {
+    const ids = await deps.githubClient.listUserInstallationIds(params.userAccessToken);
+    for (const installationId of ids) {
+      try {
+        await connectInstallation(deps, { installationId, ...params });
+      } catch (error) {
+        request.log.error({ err: error, installationId }, 'could not refresh an installation');
+      }
+    }
+  } catch (error) {
+    request.log.error({ err: error }, 'could not list installations at sign-in');
+  }
 }
 
 /**
@@ -86,15 +133,10 @@ export async function completeInstallConfirmation(
       return errorRedirect('install_not_permitted');
     }
 
-    const { installation, repositories } = await syncInstallation(installationId, {
-      client: deps.githubClient,
-      appAuth: deps.githubAppAuth,
-    });
-
-    await upsertInstallationAndRepositories(deps.db, {
-      installation,
-      repositories,
-      connectedByUserId: request.user.id,
+    await connectInstallation(deps, {
+      installationId,
+      userAccessToken,
+      userId: request.user.id,
     });
 
     return reply.redirect(new URL('/repositories', deps.webAppUrl).toString());
@@ -149,8 +191,19 @@ export function registerGitHubRoutes(app: FastifyInstance, deps: GitHubRoutesDep
     },
   );
 
-  app.get('/repositories', { preHandler: requireAuth }, async (request) => {
-    const repositories = await getRepositoriesForUser(deps.db, request.user!.id);
+  app.get('/repositories', { preHandler: requireAuth }, async (request, reply) => {
+    const listed = await getRepositoriesForUser(deps.db, request.user!.id);
+    // The list carries verdicts and finding locations, so each repository in
+    // it is re-checked like an opened one. Any missing answer refuses the
+    // whole list: a silently shorter list would read as "not connected".
+    const access = await checkRepositoryAccess(
+      deps,
+      request.user!.id,
+      listed.map((repo) => repo.id),
+    );
+    if ([...access.values()].includes('unavailable')) return sendAccessUnavailable(reply);
+    const repositories = listed.filter((repo) => access.get(repo.id) === 'granted');
+
     const latestAnalysisByRepo = await getLatestAnalysisForRepositories(
       deps.db,
       repositories.map((repo) => repo.id),

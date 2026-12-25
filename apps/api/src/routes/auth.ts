@@ -11,7 +11,7 @@ import {
   validateAndConsumeState,
 } from '../plugins/oauth-state.js';
 import { requireAuth, SESSION_COOKIE_NAME } from '../plugins/session.js';
-import { completeInstallConfirmation } from './github.js';
+import { completeInstallConfirmation, refreshInstallationsForUser } from './github.js';
 
 const OAUTH_STATE_COOKIE = 'gh_oauth_state';
 const SESSION_MAX_AGE_SECONDS = 30 * 24 * 60 * 60; // 30 days
@@ -72,10 +72,11 @@ export function registerAuthRoutes(app: FastifyInstance, deps: AuthRoutesDeps): 
           code: request.query.code,
         });
         const profile = await deps.githubClient.getAuthenticatedUser(userAccessToken);
+        const user = await findOrCreateUserByGitHubProfile(deps.db, profile);
+        await refreshInstallationsForUser(request, deps, { userAccessToken, userId: user.id });
         // The user access token is never persisted or logged -- it goes out
         // of scope here and is discarded.
 
-        const user = await findOrCreateUserByGitHubProfile(deps.db, profile);
         const { token } = await createSession(deps.db, user.id);
 
         setCookie(reply, SESSION_COOKIE_NAME, token, {

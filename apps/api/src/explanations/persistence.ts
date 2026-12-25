@@ -1,5 +1,6 @@
 import { and, desc, eq } from 'drizzle-orm';
 import { schema, type Database } from '@patchwork/db';
+import { repositoryAccessibleTo } from '../github/repository-access.js';
 import { impactCoverageSchema } from '../analysis/impact/types.js';
 import { stripeEvidenceSchema } from '../analysis/evidence/types.js';
 import type { ExplanationContextSource } from './context.js';
@@ -17,7 +18,7 @@ import { explanationSchema, type Explanation } from './types.js';
 
 /**
  * Everything the explanation context needs about one assessment, scoped to
- * installations the given user connected -- the same ownership join
+ * repositories the given user can access -- the same ownership join
  * getImpactAssessmentForUser uses, so a foreign or unknown assessment id
  * returns null and the route 404s without ever confirming it exists.
  *
@@ -71,10 +72,7 @@ export async function getAssessmentForExplanation(
       eq(schema.analysisEvidence.analysisRunId, schema.analysisRuns.id),
     )
     .where(
-      and(
-        eq(schema.impactAssessments.id, impactAssessmentId),
-        eq(schema.githubInstallations.connectedByUserId, userId),
-      ),
+      and(eq(schema.impactAssessments.id, impactAssessmentId), repositoryAccessibleTo(db, userId)),
     )
     .limit(1);
 

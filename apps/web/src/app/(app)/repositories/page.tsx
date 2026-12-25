@@ -1,5 +1,6 @@
 import Link from 'next/link';
 import { ArrowRight, Lock, X } from 'lucide-react';
+import { AccessUnconfirmed } from '@/components/access-unconfirmed';
 import { buttonVariantClassName } from '@/components/button-styles';
 import { ErrorBanner } from '@/components/error-banner';
 import { apiFetch, API_URL } from '@/lib/api';
@@ -500,6 +501,7 @@ export default async function RepositoriesPage({
 
   // A failed list request is not an empty estate: saying "connect your first
   // repository" here would claim something the API never said.
+  if (reposResponse.status === 503) return <AccessUnconfirmed />;
   if (!reposResponse.ok) {
     return (
       <main className={MAIN}>

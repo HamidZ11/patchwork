@@ -9,12 +9,14 @@ import {
   getRepositoryForUser,
   upsertSnapshot,
 } from '../analysis/persistence.js';
+import type { RequireRepositoryAccess } from '../plugins/repository-access.js';
 import { requireAuth } from '../plugins/session.js';
 
 export interface AnalysesRoutesDeps {
   db: Database;
   githubClient: GitHubClient;
   githubAppAuth: GitHubAppAuth;
+  requireRepositoryAccess: RequireRepositoryAccess;
 }
 
 /**
@@ -28,7 +30,7 @@ export interface AnalysesRoutesDeps {
 export function registerAnalysesRoutes(app: FastifyInstance, deps: AnalysesRoutesDeps): void {
   app.post<{ Params: { id: string } }>(
     '/repositories/:id/analyses',
-    { preHandler: requireAuth },
+    { preHandler: [requireAuth, deps.requireRepositoryAccess('repository')] },
     async (request, reply) => {
       const repository = await getRepositoryForUser(deps.db, request.user!.id, request.params.id);
       if (!repository) {

@@ -53,6 +53,12 @@ export interface GitHubRepository {
   defaultBranch: string;
 }
 
+export interface GitHubRepositoryPermission {
+  /** GitHub's base role: 'admin' | 'write' | 'read' | 'none'. */
+  permission: string;
+  userId: number | null;
+}
+
 export interface GitHubTreeEntry {
   path: string;
   blobSha: string;
@@ -78,7 +84,28 @@ export interface GitHubClient {
   }) => Promise<string>;
   getAuthenticatedUser: (userAccessToken: string) => Promise<GitHubUserProfile>;
   getInstallation: (installationId: number, appToken: string) => Promise<GitHubInstallationInfo>;
-  listInstallationRepositories: (installationToken: string) => Promise<GitHubRepository[]>;
+  /**
+   * The repositories of one installation that the user behind
+   * `userAccessToken` can access (`GET /user/installations/{id}/repositories`)
+   * -- not everything the installation covers.
+   */
+  listUserInstallationRepositories: (
+    installationId: number,
+    userAccessToken: string,
+  ) => Promise<GitHubRepository[]>;
+  /**
+   * A user's current permission on a repository, asked with an installation
+   * token, so it needs nothing from the user. Null when GitHub answers 404
+   * (no such user, or the repository is not visible to the installation).
+   * `userId` is the account GitHub resolved the login to: logins can be
+   * renamed and reused, so callers must compare it with the id they expect.
+   */
+  getUserRepositoryPermission: (
+    owner: string,
+    name: string,
+    login: string,
+    installationToken: string,
+  ) => Promise<GitHubRepositoryPermission | null>;
   /**
    * The ids of every installation of this App that the user behind
    * `userAccessToken` can access, as GitHub itself reports it for that
@@ -256,18 +283,19 @@ export function createGitHubClient(fetchImpl: typeof fetch = fetch): GitHubClien
     };
   }
 
-  async function listInstallationRepositories(
-    installationToken: string,
+  async function listUserInstallationRepositories(
+    installationId: number,
+    userAccessToken: string,
   ): Promise<GitHubRepository[]> {
     const repositories: GitHubRepository[] = [];
 
     for (let page = 1; page <= MAX_REPOSITORY_PAGES; page += 1) {
       const response = await fetchImpl(
-        `https://api.github.com/installation/repositories?per_page=${REPOSITORIES_PER_PAGE}&page=${page}`,
-        { headers: authHeaders(installationToken) },
+        `https://api.github.com/user/installations/${installationId}/repositories?per_page=${REPOSITORIES_PER_PAGE}&page=${page}`,
+        { headers: authHeaders(userAccessToken) },
       );
       if (!response.ok)
-        throw new GitHubApiError('list_installation_repositories_failed', response.status);
+        throw new GitHubApiError('list_user_installation_repositories_failed', response.status);
 
       const data = (await response.json()) as {
         repositories: Array<{
@@ -402,6 +430,23 @@ export function createGitHubClient(fetchImpl: typeof fetch = fetch): GitHubClien
       await errorDetails(response),
       Number.isFinite(retryAfterSeconds) ? retryAfterSeconds : undefined,
     );
+  }
+
+  async function getUserRepositoryPermission(
+    owner: string,
+    name: string,
+    login: string,
+    installationToken: string,
+  ): Promise<GitHubRepositoryPermission | null> {
+    const response = await fetchImpl(
+      `https://api.github.com/repos/${owner}/${name}/collaborators/${encodeURIComponent(login)}/permission`,
+      { headers: authHeaders(installationToken) },
+    );
+    if (response.status === 404) return null;
+    if (!response.ok) throw await apiError('get_user_repository_permission_failed', response);
+
+    const data = (await response.json()) as { permission: string; user: { id: number } | null };
+    return { permission: data.permission, userId: data.user?.id ?? null };
   }
 
   async function getCommitTreeSha(
@@ -634,7 +679,8 @@ export function createGitHubClient(fetchImpl: typeof fetch = fetch): GitHubClien
     exchangeOAuthCode,
     getAuthenticatedUser,
     getInstallation,
-    listInstallationRepositories,
+    listUserInstallationRepositories,
+    getUserRepositoryPermission,
     listUserInstallationIds,
     getBranchCommitSha,
     downloadRepositoryArchive,

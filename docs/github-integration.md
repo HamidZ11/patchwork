@@ -13,9 +13,10 @@ and see the connected repository. See
 - **User authorization (identity)**: the App's user-to-server OAuth flow.
   `GET /auth/github/login` → `github.com/login/oauth/authorize` →
   `GET /auth/github/callback`. Establishes _who_ is using Patchwork. The
-  GitHub user access token is used once (to fetch `id`/`login`/`avatar_url`
-  from `GET /user`) and discarded immediately — never persisted, never
-  logged.
+  GitHub user access token is used during the callback (to fetch
+  `id`/`login`/`avatar_url` from `GET /user`, and to refresh which
+  repositories the person can access) and then discarded — never persisted,
+  never logged.
 - **Installation (repository access)**: the App's installation flow.
   `GET /github/install` (session required) →
   `github.com/apps/<slug>/installations/new` →
@@ -89,32 +90,51 @@ and only there is the installation connected, if all of these hold:
    installation.
 
 Otherwise the browser is redirected with `error=install_not_permitted` and
-nothing is stored. The user access token is used for those two reads and
-discarded: never persisted, never logged. The App-JWT lookup still runs
-afterwards, as before, to fetch the installation's account and
-repositories.
+nothing is stored. The user access token is used for those reads and for
+listing the person's repositories, then discarded: never persisted, never
+logged. The App-JWT lookup still runs afterwards, to fetch the
+installation's account.
 
 **What "can access" means.** GitHub lists an installation for a user who
 has explicit read, write or admin permission on at least one repository
 the installation covers: an owner, a collaborator, or a member of the
-organization with access to such a repository. It is not limited to
-organization owners or to whoever installed the App. Combined with "first
-connector wins" below, the first such person to connect an organization's
-installation becomes its only Patchwork user, and Patchwork then lists
-every repository the installation covers, not only the ones that person
-can read on GitHub. Narrowing that needs a per-user repository check
-(`GET /user/installations/{id}/repositories`) or a team model; neither
-exists yet.
+organization with access to such a repository. Access is therefore stored
+per person **and** per repository, never per installation:
 
-**Explicit limitation (org installations, "first connector wins")**: a
-`github_installations` row records `connected_by_user_id` — whichever
-Patchwork user's callback first created it. If a _different_ user later
-completes a callback for the same `github_installation_id` (e.g. two
-teammates both installing on the same org), ownership is **not
-reassigned** — the metadata upsert still succeeds idempotently, but the
-original connector stays recorded. There is no multi-user/team access
-model yet. This is intentional, not an oversight — see
-[docs/data-model.md](data-model.md).
+- **Connecting stores only what that person can access.** The repository
+  list comes from `GET /user/installations/{id}/repositories` with their own
+  token, and `repository_access` gets one row per listed repository for that
+  person. Repositories GitHub no longer lists for them are removed.
+- **Order does not matter.** Everyone gets their own rows, so a member who
+  connects first cannot lock out an admin, and an admin connecting does not
+  widen the member. `connected_by_user_id` only records who was first.
+- **Signing in connects too.** Every sign-in runs the same refresh for each
+  installation GitHub lists for the user. This is how a later arrival gets
+  in: GitHub only sends the browser back to the Setup URL when an existing
+  installation is changed, not when it is just viewed. It is best effort
+  and never blocks the sign-in.
+- **Access is re-checked on use.** Listing or opening a repository, or
+  opening or acting on anything derived from one, asks GitHub for the
+  person's current permission
+  (`GET /repos/{owner}/{repo}/collaborators/{login}/permission`) using the
+  App's installation token, so no user token is kept for it. This needs only
+  the Metadata: Read-only permission. A yes is reused for 2 minutes
+  (`ACCESS_CACHE_MS` in `apps/api/src/github/repository-access.ts`); a no is
+  answered with the same 404 as an unknown id; no usable answer (outage, rate
+  limit, 8 seconds of silence) is a 503. Neither is cached.
+
+**Known limits.**
+
+- On a **public** repository, GitHub is expected to report `read` for anyone,
+  so a person who has a `repository_access` row and then loses their role
+  keeps passing the re-check there until their next sign-in removes the row.
+- The re-check looks the person up by login and refuses if GitHub resolves it
+  to a different account id. Someone who renames their GitHub account is
+  refused until they sign in again.
+- The check runs when an action is **started**. Work already queued for the
+  worker is not re-checked before it runs.
+- Patchwork asks only whether the person can read the repository. Someone
+  with read access can still have Patchwork open a pull request.
 
 ### Credentials (generate, use, discard)
 

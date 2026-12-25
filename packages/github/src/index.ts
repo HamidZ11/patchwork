@@ -7,6 +7,7 @@ export {
   type GitHubInstallationInfo,
   type GitHubPullRequestSummary,
   type GitHubRepository,
+  type GitHubRepositoryPermission,
   type GitHubTreeEntry,
   type GitHubUserProfile,
 } from './client.js';

@@ -49,7 +49,7 @@ model plus what's actually implemented today.
   account as the Patchwork session and (b) `GET /user/installations` lists
   that installation. The App-JWT lookup (`GET /app/installations/{id}`) is
   not an authorization check: it succeeds for any installation of the App.
-  The user token is used for those two reads and discarded. See
+  The user token is discarded when the callback ends. See
   [docs/github-integration.md](github-integration.md) for the flow and for
   who GitHub counts as able to access an installation.
 - Auth/authorization enforcement lives in `apps/api/src/plugins/session.ts`
@@ -57,6 +57,13 @@ model plus what's actually implemented today.
   preHandler applied per-route (`/auth/me`, `/github/install`,
   `/github/install/callback`, `/repositories`) — matching this document's
   earlier intent: middleware applied per-route, not globally bypassed.
+- Repository access is per person and re-checked with GitHub. Every route
+  that takes the id of a repository, or of anything derived from one, also
+  runs `requireRepositoryAccess` (`apps/api/src/plugins/repository-access.ts`):
+  GitHub must confirm the user's current permission, with a yes reused for at
+  most 2 minutes. A no is a 404, no usable answer is a 503, and both fail
+  closed. A new `:id` route must add it. Known limits are listed in
+  [docs/github-integration.md](github-integration.md).
 
 ### GitHub credentials
 
@@ -67,8 +74,9 @@ model plus what's actually implemented today.
   permission rationale, including the manual approval step existing
   installations must complete).
 - **Generate, use, discard** — no GitHub credential is ever persisted:
-  - The user's OAuth access token is used once (to fetch their GitHub
-    profile) and discarded — never written to the database.
+  - The user's OAuth access token is used only while the callback that
+    received it runs (their profile, and the installations and repositories
+    they can access) and discarded — never written to the database.
   - Installation access tokens and App JWTs are generated on demand via
     `@octokit/auth-app` (`apps/api/src/github/auth.ts`), used immediately,
     and discarded. Only the `github_installation_id` is persisted.
@@ -157,10 +165,10 @@ being trusted, and processing must be idempotent.
 
 **Tenant/repository isolation.** Once multiple customers exist,
 authorization must enforce that one customer's data (repositories, patches,
-assessments) is never visible or actionable by another. Partially addressed
-today: `/repositories` only ever returns rows for installations the current
-session's user connected. Full multi-tenant isolation (e.g. team access to
-a shared installation) remains an open question — see data-model.md.
+assessments) is never visible or actionable by another. Addressed per
+repository: a user sees and acts on only the repositories GitHub currently
+confirms they can access. People with access to the same repository share its
+results. There are no Patchwork-side roles.
 
 **Untrusted repository execution.** Anything that runs customer code —
 including `npm install` / `pnpm install`, which can execute arbitrary
@@ -251,8 +259,8 @@ with `--frozen-lockfile`. No automated vulnerability scanning exists yet.
   actually needs persisting).
 - Exact sandbox design for untrusted repository execution (see
   [verification.md](verification.md)) is undecided.
-- Multi-tenant/team access model beyond "first connector wins" (see
-  data-model.md).
+- Access model beyond per-person repository access, such as Patchwork-side
+  roles (see data-model.md).
 - Whether a future slice needs to cache/retain extracted repository
   content across repeated analyses (currently: none, every trigger
   re-downloads and deletes immediately).
