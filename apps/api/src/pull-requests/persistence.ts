@@ -92,6 +92,7 @@ export async function getVerificationRunForPublish(
 
   if (!row) return null;
 
+  // eslint-disable-next-line no-restricted-syntax -- known gap: stored JSON still read without parsing it
   const manifest = row.manifest as VerificationManifestShape | null;
 
   return {

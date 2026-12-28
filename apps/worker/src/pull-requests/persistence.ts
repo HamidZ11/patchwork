@@ -110,6 +110,7 @@ export async function getPublishContext(
     .where(eq(schema.verificationSteps.verificationRunId, row.verificationRunId))
     .orderBy(schema.verificationSteps.sequence);
 
+  // eslint-disable-next-line no-restricted-syntax -- known gap: stored JSON still read without parsing it
   const manifest = row.verificationManifest as VerificationManifestShape | null;
 
   return {
@@ -119,9 +120,12 @@ export async function getPublishContext(
     diff: row.diff,
     changedFiles: row.changedFiles,
     transformationKind: row.transformationKind,
-    postconditionChecks: (
-      (row.postconditionResult as PersistedPostconditionCheck[] | null) ?? []
-    ).map((check) => ({ name: check.name, passed: check.passed })),
+    postconditionChecks:
+      // eslint-disable-next-line no-restricted-syntax -- known gap: stored JSON still read without parsing it
+      ((row.postconditionResult as PersistedPostconditionCheck[] | null) ?? []).map((check) => ({
+        name: check.name,
+        passed: check.passed,
+      })),
     verificationRunId: row.verificationRunId,
     verificationRunStatus: row.verificationRunStatus,
     verificationDiffSha256: manifest?.patch?.diffSha256 ?? null,

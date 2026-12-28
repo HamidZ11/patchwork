@@ -206,6 +206,7 @@ export async function getLatestAnalysisForRepositories(
   for (const row of rows) {
     if (latest.has(row.repositoryId)) continue;
 
+    // eslint-disable-next-line no-restricted-syntax -- known gap: stored JSON still read without parsing it
     const evidence = row.evidence as StripeEvidence | null;
     const firstSdk = evidence?.installedSdks[0];
 

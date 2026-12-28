@@ -65,6 +65,7 @@ export async function getAnalysisRunForUser(
     .limit(1);
 
   if (!row) return null;
+  // eslint-disable-next-line no-restricted-syntax -- known gap: stored JSON still read without parsing it
   return { ...row, evidence: (row.evidence as StripeEvidence | null) ?? null };
 }
 
@@ -278,6 +279,7 @@ export async function getAnalysisRunDetail(
 
   return {
     ...run,
+    // eslint-disable-next-line no-restricted-syntax -- known gap: stored JSON still read without parsing it
     evidence: (run.evidence as StripeEvidence | null) ?? null,
     assessments: assessmentRows.map((row) => {
       const parsedCoverage = impactCoverageSchema.safeParse(row.coverage);
