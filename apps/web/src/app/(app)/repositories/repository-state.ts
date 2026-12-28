@@ -72,6 +72,12 @@ export type ImpactState =
 
 export type ImpactStateKind = ImpactState['kind'];
 
+type NonEmpty<T> = readonly [T, ...T[]];
+
+function isNonEmpty<T>(items: readonly T[]): items is NonEmpty<T> {
+  return items.length > 0;
+}
+
 export function computeImpactState(repo: Repository): ImpactState {
   const { latestAnalysis } = repo;
   if (!latestAnalysis) return { kind: 'not_analysed' };
@@ -79,8 +85,12 @@ export function computeImpactState(repo: Repository): ImpactState {
   if (latestAnalysis.status !== 'completed') return { kind: 'not_assessed' };
 
   const assessments = latestAnalysis.latestImpactAssessments;
-  if (assessments.length === 0) return { kind: 'not_assessed' };
+  if (!isNonEmpty(assessments)) return { kind: 'not_assessed' };
+  return verdictOf(assessments);
+}
 
+/** Takes at least one assessment, so a run with none cannot reach `clear`. */
+function verdictOf(assessments: NonEmpty<LatestImpactAssessment>): ImpactState {
   const affectedCount = assessments.filter((a) => a.status === 'AFFECTED').length;
   const uncertainCount = assessments.filter((a) => a.status === 'UNCERTAIN').length;
   const assessedCount = assessments.length;

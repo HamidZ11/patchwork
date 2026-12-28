@@ -150,7 +150,7 @@ export function registerPullRequestAttemptsRoutes(
 
   app.get<{ Params: { id: string } }>(
     '/pull-request-attempts/:id',
-    { preHandler: [requireAuth, deps.requireRepositoryAccess('pullRequestAttempt')] },
+    { preHandler: [requireAuth, deps.requireRepositoryAccess('pullRequestAttempt', 'read')] },
     async (request, reply) => {
       const attempt = await getPullRequestAttemptForUser(
         deps.db,

@@ -36,7 +36,7 @@ export function registerImpactAssessmentsRoutes(
 ): void {
   app.post<{ Params: { id: string } }>(
     '/analysis-runs/:id/impact-assessments',
-    { preHandler: [requireAuth, deps.requireRepositoryAccess('analysisRun')] },
+    { preHandler: [requireAuth, deps.requireRepositoryAccess('analysisRun', 'read')] },
     async (request, reply) => {
       const run = await getAnalysisRunForUser(deps.db, request.user!.id, request.params.id);
       if (!run) {
@@ -112,7 +112,7 @@ export function registerImpactAssessmentsRoutes(
    */
   app.get<{ Params: { id: string } }>(
     '/analysis-runs/:id',
-    { preHandler: [requireAuth, deps.requireRepositoryAccess('analysisRun')] },
+    { preHandler: [requireAuth, deps.requireRepositoryAccess('analysisRun', 'read')] },
     async (request, reply) => {
       const run = await getAnalysisRunDetail(deps.db, request.user!.id, request.params.id);
       if (!run) {

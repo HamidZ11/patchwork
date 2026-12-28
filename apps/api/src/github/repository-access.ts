@@ -4,6 +4,7 @@ import {
   askRepositoryPermission,
   type GitHubAppAuth,
   type GitHubClient,
+  type InstallationToken,
   type RepositoryPermission,
 } from '@patchwork/github';
 
@@ -84,8 +85,8 @@ export async function checkRepositoryAccess(
   }
 
   // One installation token per installation, however many repositories.
-  const tokens = new Map<number, Promise<string>>();
-  const getInstallationToken = (id: number): Promise<string> => {
+  const tokens = new Map<number, Promise<InstallationToken>>();
+  const getInstallationToken = (id: number): Promise<InstallationToken> => {
     const token = tokens.get(id) ?? deps.githubAppAuth.getInstallationToken(id);
     tokens.set(id, token);
     return token;

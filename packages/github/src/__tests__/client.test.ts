@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { createGitHubClient, GitHubApiError } from '../client.js';
+import type { AppToken, InstallationToken, UserAccessToken } from '../tokens.js';
 
 function jsonResponse(body: unknown, ok = true, status = 200): Response {
   return { ok, status, json: async () => body } as Response;
@@ -37,7 +38,10 @@ describe('listUserInstallationRepositories', () => {
     }) as typeof fetch;
 
     const client = createGitHubClient(fetchImpl);
-    const repositories = await client.listUserInstallationRepositories(55, 'fake-token');
+    const repositories = await client.listUserInstallationRepositories(
+      55,
+      'fake-token' as UserAccessToken,
+    );
 
     expect(requestedPages).toEqual([1, 2]);
     expect(repositories).toHaveLength(101);
@@ -75,7 +79,10 @@ describe('listUserInstallationRepositories', () => {
     }) as typeof fetch;
 
     const client = createGitHubClient(countingFetch);
-    const repositories = await client.listUserInstallationRepositories(55, 'fake-token');
+    const repositories = await client.listUserInstallationRepositories(
+      55,
+      'fake-token' as UserAccessToken,
+    );
 
     expect(callCount).toBe(1);
     expect(repositories).toHaveLength(1);
@@ -85,9 +92,9 @@ describe('listUserInstallationRepositories', () => {
     const fetchImpl = (async () => jsonResponse({}, false, 401)) as typeof fetch;
     const client = createGitHubClient(fetchImpl);
 
-    await expect(client.listUserInstallationRepositories(55, 'bad-token')).rejects.toBeInstanceOf(
-      GitHubApiError,
-    );
+    await expect(
+      client.listUserInstallationRepositories(55, 'bad-token' as UserAccessToken),
+    ).rejects.toBeInstanceOf(GitHubApiError);
   });
 });
 
@@ -101,7 +108,7 @@ describe('listUserInstallationIds', () => {
     }) as typeof fetch;
 
     const client = createGitHubClient(fetchImpl);
-    const ids = await client.listUserInstallationIds('user-token');
+    const ids = await client.listUserInstallationIds('user-token' as UserAccessToken);
 
     expect(ids).toEqual([11, 22]);
     expect(requests).toEqual([
@@ -123,7 +130,7 @@ describe('listUserInstallationIds', () => {
     }) as typeof fetch;
 
     const client = createGitHubClient(fetchImpl);
-    const ids = await client.listUserInstallationIds('user-token');
+    const ids = await client.listUserInstallationIds('user-token' as UserAccessToken);
 
     expect(requestedPages).toEqual([1, 2]);
     expect(ids).toHaveLength(101);
@@ -134,9 +141,9 @@ describe('listUserInstallationIds', () => {
     const fetchImpl = (async () => jsonResponse({}, false, 401)) as typeof fetch;
     const client = createGitHubClient(fetchImpl);
 
-    await expect(client.listUserInstallationIds('bad-token')).rejects.toBeInstanceOf(
-      GitHubApiError,
-    );
+    await expect(
+      client.listUserInstallationIds('bad-token' as UserAccessToken),
+    ).rejects.toBeInstanceOf(GitHubApiError);
   });
 });
 
@@ -152,7 +159,7 @@ describe('getUserRepositoryPermission', () => {
       'acme',
       'widgets',
       'octocat',
-      'installation-token',
+      'installation-token' as InstallationToken,
     );
 
     expect(urls).toEqual([
@@ -168,10 +175,20 @@ describe('getUserRepositoryPermission', () => {
       );
 
     await expect(
-      answering(404).getUserRepositoryPermission('acme', 'widgets', 'octocat', 't'),
+      answering(404).getUserRepositoryPermission(
+        'acme',
+        'widgets',
+        'octocat',
+        't' as InstallationToken,
+      ),
     ).resolves.toBeNull();
     await expect(
-      answering(503).getUserRepositoryPermission('acme', 'widgets', 'octocat', 't'),
+      answering(503).getUserRepositoryPermission(
+        'acme',
+        'widgets',
+        'octocat',
+        't' as InstallationToken,
+      ),
     ).rejects.toMatchObject({ status: 503, details: 'nope' });
   });
 });
@@ -185,7 +202,7 @@ describe('getInstallation', () => {
       })) as typeof fetch;
     const client = createGitHubClient(fetchImpl);
 
-    const installation = await client.getInstallation(55, 'app-token');
+    const installation = await client.getInstallation(55, 'app-token' as AppToken);
 
     expect(installation).toEqual({
       id: 55,
@@ -199,6 +216,8 @@ describe('getInstallation', () => {
     const fetchImpl = (async () => jsonResponse({ id: 55, account: null })) as typeof fetch;
     const client = createGitHubClient(fetchImpl);
 
-    await expect(client.getInstallation(55, 'app-token')).rejects.toBeInstanceOf(GitHubApiError);
+    await expect(client.getInstallation(55, 'app-token' as AppToken)).rejects.toBeInstanceOf(
+      GitHubApiError,
+    );
   });
 });

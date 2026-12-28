@@ -8,6 +8,7 @@ import {
   type GitHubClient,
   type GitHubRepository,
   type GitHubUserProfile,
+  type UserAccessToken,
 } from '@patchwork/github';
 import { buildApp } from '../app.js';
 import { ACCESS_CACHE_MS, checkRepositoryAccess } from '../github/repository-access.js';
@@ -55,7 +56,7 @@ function createOrganization() {
       .filter((repo) => access.get(login)?.[repo.name])
       .map((repo) => ({ ...repo, userCanWrite: access.get(login)?.[repo.name] !== 'read' }));
   const client: GitHubClient = fakeGitHubClient({
-    exchangeOAuthCode: async ({ code }) => code,
+    exchangeOAuthCode: async ({ code }) => code as UserAccessToken,
     getAuthenticatedUser: async (token) => people.find((p) => p.login === token)!,
     listUserInstallationIds: async (token) => (listedFor(token).length > 0 ? [installationId] : []),
     listUserInstallationRepositories: async (_id, token) => listedFor(token),

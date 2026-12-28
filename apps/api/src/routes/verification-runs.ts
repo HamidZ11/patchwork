@@ -76,7 +76,7 @@ export function registerVerificationRunsRoutes(
 
   app.get<{ Params: { id: string } }>(
     '/verification-runs/:id',
-    { preHandler: [requireAuth, deps.requireRepositoryAccess('verificationRun')] },
+    { preHandler: [requireAuth, deps.requireRepositoryAccess('verificationRun', 'read')] },
     async (request, reply) => {
       const [row] = await deps.db
         .select({

@@ -1,6 +1,6 @@
 import ts from 'typescript';
 import type { ExtractedFile } from '../../archive.js';
-import { nearestWorkspaceFor, workspacePathOf } from '../../evidence/manifests.js';
+import { isManifest, nearestWorkspaceFor, workspacePathOf } from '../../evidence/manifests.js';
 import { STRIPE_TYPE_STUB_CONTENT, STRIPE_TYPE_STUB_PATH } from '../stripe-type-stub.js';
 import type { Finding } from '../types.js';
 
@@ -194,9 +194,7 @@ export function scanFilesWithVisitor(
   const tsconfigFiles = files.filter((file) =>
     TSCONFIG_BASENAME_PATTERN.test(file.path.split('/').pop() ?? ''),
   );
-  const workspaceDirs = files
-    .filter((file) => file.path === 'package.json' || file.path.endsWith('/package.json'))
-    .map((file) => workspacePathOf(file.path));
+  const workspaceDirs = files.filter(isManifest).map((file) => workspacePathOf(file.path));
   if (workspaceDirs.length === 0) workspaceDirs.push('');
 
   const results = new Map<string, PredicateScanResult>();

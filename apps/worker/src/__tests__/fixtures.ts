@@ -1,5 +1,5 @@
 import { writeFile } from 'node:fs/promises';
-import type { GitHubAppAuth, GitHubClient } from '@patchwork/github';
+import type { AppToken, GitHubAppAuth, GitHubClient, InstallationToken } from '@patchwork/github';
 import { buildFixtureArchive } from './build-fixture-archive.js';
 
 /**
@@ -88,8 +88,8 @@ export function fakeGitHubClientWithArchive(
 
 export function fakeGitHubAppAuth(overrides: Partial<GitHubAppAuth> = {}): GitHubAppAuth {
   return {
-    getAppToken: async () => 'fake-app-token',
-    getInstallationToken: async () => 'fake-installation-token',
+    getAppToken: async () => 'fake-app-token' as AppToken,
+    getInstallationToken: async () => 'fake-installation-token' as InstallationToken,
     ...overrides,
   };
 }

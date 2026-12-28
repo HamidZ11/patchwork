@@ -2,6 +2,7 @@ import { createWriteStream } from 'node:fs';
 import { rm } from 'node:fs/promises';
 import { Readable, Transform } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
+import type { AppToken, InstallationToken, UserAccessToken, WriteToken } from './tokens.js';
 
 export class GitHubApiError extends Error {
   constructor(
@@ -83,9 +84,9 @@ export interface GitHubClient {
     clientId: string;
     clientSecret: string;
     code: string;
-  }) => Promise<string>;
-  getAuthenticatedUser: (userAccessToken: string) => Promise<GitHubUserProfile>;
-  getInstallation: (installationId: number, appToken: string) => Promise<GitHubInstallationInfo>;
+  }) => Promise<UserAccessToken>;
+  getAuthenticatedUser: (userAccessToken: UserAccessToken) => Promise<GitHubUserProfile>;
+  getInstallation: (installationId: number, appToken: AppToken) => Promise<GitHubInstallationInfo>;
   /**
    * The repositories of one installation that the user behind
    * `userAccessToken` can access (`GET /user/installations/{id}/repositories`)
@@ -93,7 +94,7 @@ export interface GitHubClient {
    */
   listUserInstallationRepositories: (
     installationId: number,
-    userAccessToken: string,
+    userAccessToken: UserAccessToken,
   ) => Promise<GitHubRepository[]>;
   /**
    * A user's current permission on a repository, asked with an installation
@@ -106,7 +107,7 @@ export interface GitHubClient {
     owner: string,
     name: string,
     login: string,
-    installationToken: string,
+    installationToken: InstallationToken,
   ) => Promise<GitHubRepositoryPermission | null>;
   /**
    * The ids of every installation of this App that the user behind
@@ -115,18 +116,18 @@ export interface GitHubClient {
    * installation to a person: an App JWT can look up any installation of
    * the App, whoever is asking.
    */
-  listUserInstallationIds: (userAccessToken: string) => Promise<number[]>;
+  listUserInstallationIds: (userAccessToken: UserAccessToken) => Promise<number[]>;
   getBranchCommitSha: (
     owner: string,
     name: string,
     branch: string,
-    installationToken: string,
+    installationToken: InstallationToken,
   ) => Promise<string>;
   downloadRepositoryArchive: (
     owner: string,
     name: string,
     commitSha: string,
-    installationToken: string,
+    installationToken: InstallationToken,
     destinationPath: string,
   ) => Promise<void>;
   /** The Git tree SHA a commit points at -- used as `base_tree` so a new tree only needs entries for changed files. */
@@ -134,14 +135,14 @@ export interface GitHubClient {
     owner: string,
     name: string,
     commitSha: string,
-    installationToken: string,
+    installationToken: InstallationToken,
   ) => Promise<string>;
   /** Creates a blob from exact file content (never derived from mutable HEAD) and returns its SHA. */
   createBlob: (
     owner: string,
     name: string,
     contentBase64: string,
-    installationToken: string,
+    writeToken: WriteToken<'commit'>,
   ) => Promise<string>;
   /** Creates a new tree layered on `baseTreeSha`, containing only the changed-file entries; returns the new tree's SHA. */
   createTree: (
@@ -149,21 +150,21 @@ export interface GitHubClient {
     name: string,
     baseTreeSha: string,
     entries: GitHubTreeEntry[],
-    installationToken: string,
+    writeToken: WriteToken<'commit'>,
   ) => Promise<string>;
   /** Creates a commit object (not yet reachable from any ref) and returns its SHA. */
   createCommit: (
     owner: string,
     name: string,
     params: { message: string; treeSha: string; parentShas: string[]; author: GitHubCommitAuthor },
-    installationToken: string,
+    writeToken: WriteToken<'commit'>,
   ) => Promise<string>;
   /** The tip commit SHA of `refs/heads/{branch}`, or null if that branch doesn't exist -- a 404 here is an expected, normal outcome, never an error. */
   getBranchRefSha: (
     owner: string,
     name: string,
     branch: string,
-    installationToken: string,
+    installationToken: InstallationToken,
   ) => Promise<string | null>;
   /** Creates a brand-new branch ref. No force/update variant is exposed anywhere on this client -- an existing ref of the same name always fails (surfaced as GitHubApiError), never silently overwritten. */
   createBranchRef: (
@@ -171,26 +172,26 @@ export interface GitHubClient {
     name: string,
     branch: string,
     commitSha: string,
-    installationToken: string,
+    writeToken: WriteToken<'branch'>,
   ) => Promise<void>;
   createPullRequest: (
     owner: string,
     name: string,
     params: { title: string; body: string; head: string; base: string },
-    installationToken: string,
+    writeToken: WriteToken<'pull_request'>,
   ) => Promise<GitHubPullRequestSummary>;
   getPullRequest: (
     owner: string,
     name: string,
     number: number,
-    installationToken: string,
+    installationToken: InstallationToken,
   ) => Promise<GitHubPullRequestSummary>;
   /** Open PRs whose head is exactly `{owner}:{branch}` on this repository -- a defense-in-depth duplicate check alongside persisted state, never the primary mechanism. */
   listOpenPullRequestsForHead: (
     owner: string,
     name: string,
     branch: string,
-    installationToken: string,
+    installationToken: InstallationToken,
   ) => Promise<GitHubPullRequestSummary[]>;
   /**
    * Resolves the numeric user id of the App's own bot machine-user
@@ -212,7 +213,17 @@ const REPOSITORIES_PER_PAGE = 100;
 const MAX_USER_INSTALLATION_PAGES = 50;
 const USER_INSTALLATIONS_PER_PAGE = 100;
 
-function authHeaders(token: string): Record<string, string> {
+/** For everything except `/app/*`. An App JWT is not accepted there, by GitHub or by this type. */
+function authHeaders(token: InstallationToken | UserAccessToken): Record<string, string> {
+  return bearerHeaders(token);
+}
+
+/** For `/app/*`, the only endpoints that take the App's own JWT. */
+function appAuthHeaders(token: AppToken): Record<string, string> {
+  return bearerHeaders(token);
+}
+
+function bearerHeaders(token: string): Record<string, string> {
   return {
     Authorization: `Bearer ${token}`,
     Accept: 'application/vnd.github+json',
@@ -230,7 +241,7 @@ export function createGitHubClient(fetchImpl: typeof fetch = fetch): GitHubClien
     clientId: string;
     clientSecret: string;
     code: string;
-  }): Promise<string> {
+  }): Promise<UserAccessToken> {
     const response = await fetchImpl('https://github.com/login/oauth/access_token', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
@@ -245,10 +256,12 @@ export function createGitHubClient(fetchImpl: typeof fetch = fetch): GitHubClien
     const data = (await response.json()) as { access_token?: string; error?: string };
     if (!data.access_token)
       throw new GitHubApiError(data.error ?? 'oauth_exchange_failed', response.status);
-    return data.access_token;
+    return data.access_token as UserAccessToken;
   }
 
-  async function getAuthenticatedUser(userAccessToken: string): Promise<GitHubUserProfile> {
+  async function getAuthenticatedUser(
+    userAccessToken: UserAccessToken,
+  ): Promise<GitHubUserProfile> {
     const response = await fetchImpl('https://api.github.com/user', {
       headers: authHeaders(userAccessToken),
     });
@@ -264,10 +277,10 @@ export function createGitHubClient(fetchImpl: typeof fetch = fetch): GitHubClien
 
   async function getInstallation(
     installationId: number,
-    appToken: string,
+    appToken: AppToken,
   ): Promise<GitHubInstallationInfo> {
     const response = await fetchImpl(`https://api.github.com/app/installations/${installationId}`, {
-      headers: authHeaders(appToken),
+      headers: appAuthHeaders(appToken),
     });
     if (!response.ok) throw new GitHubApiError('get_installation_failed', response.status);
 
@@ -287,7 +300,7 @@ export function createGitHubClient(fetchImpl: typeof fetch = fetch): GitHubClien
 
   async function listUserInstallationRepositories(
     installationId: number,
-    userAccessToken: string,
+    userAccessToken: UserAccessToken,
   ): Promise<GitHubRepository[]> {
     const repositories: GitHubRepository[] = [];
 
@@ -329,7 +342,7 @@ export function createGitHubClient(fetchImpl: typeof fetch = fetch): GitHubClien
     return repositories;
   }
 
-  async function listUserInstallationIds(userAccessToken: string): Promise<number[]> {
+  async function listUserInstallationIds(userAccessToken: UserAccessToken): Promise<number[]> {
     const installationIds: number[] = [];
 
     for (let page = 1; page <= MAX_USER_INSTALLATION_PAGES; page += 1) {
@@ -352,7 +365,7 @@ export function createGitHubClient(fetchImpl: typeof fetch = fetch): GitHubClien
     owner: string,
     name: string,
     branch: string,
-    installationToken: string,
+    installationToken: InstallationToken,
   ): Promise<string> {
     const response = await fetchImpl(
       `https://api.github.com/repos/${owner}/${name}/commits/${encodeURIComponent(branch)}`,
@@ -379,7 +392,7 @@ export function createGitHubClient(fetchImpl: typeof fetch = fetch): GitHubClien
     owner: string,
     name: string,
     commitSha: string,
-    installationToken: string,
+    installationToken: InstallationToken,
     destinationPath: string,
   ): Promise<void> {
     const response = await fetchImpl(
@@ -440,7 +453,7 @@ export function createGitHubClient(fetchImpl: typeof fetch = fetch): GitHubClien
     owner: string,
     name: string,
     login: string,
-    installationToken: string,
+    installationToken: InstallationToken,
   ): Promise<GitHubRepositoryPermission | null> {
     const response = await fetchImpl(
       `https://api.github.com/repos/${owner}/${name}/collaborators/${encodeURIComponent(login)}/permission`,
@@ -457,7 +470,7 @@ export function createGitHubClient(fetchImpl: typeof fetch = fetch): GitHubClien
     owner: string,
     name: string,
     commitSha: string,
-    installationToken: string,
+    installationToken: InstallationToken,
   ): Promise<string> {
     const response = await fetchImpl(
       `https://api.github.com/repos/${owner}/${name}/git/commits/${encodeURIComponent(commitSha)}`,
@@ -475,11 +488,11 @@ export function createGitHubClient(fetchImpl: typeof fetch = fetch): GitHubClien
     owner: string,
     name: string,
     contentBase64: string,
-    installationToken: string,
+    writeToken: WriteToken<'commit'>,
   ): Promise<string> {
     const response = await fetchImpl(`https://api.github.com/repos/${owner}/${name}/git/blobs`, {
       method: 'POST',
-      headers: { ...authHeaders(installationToken), 'Content-Type': 'application/json' },
+      headers: { ...authHeaders(writeToken), 'Content-Type': 'application/json' },
       body: JSON.stringify({ content: contentBase64, encoding: 'base64' }),
     });
     if (!response.ok) {
@@ -495,11 +508,11 @@ export function createGitHubClient(fetchImpl: typeof fetch = fetch): GitHubClien
     name: string,
     baseTreeSha: string,
     entries: GitHubTreeEntry[],
-    installationToken: string,
+    writeToken: WriteToken<'commit'>,
   ): Promise<string> {
     const response = await fetchImpl(`https://api.github.com/repos/${owner}/${name}/git/trees`, {
       method: 'POST',
-      headers: { ...authHeaders(installationToken), 'Content-Type': 'application/json' },
+      headers: { ...authHeaders(writeToken), 'Content-Type': 'application/json' },
       body: JSON.stringify({
         base_tree: baseTreeSha,
         tree: entries.map((entry) => ({
@@ -522,11 +535,11 @@ export function createGitHubClient(fetchImpl: typeof fetch = fetch): GitHubClien
     owner: string,
     name: string,
     params: { message: string; treeSha: string; parentShas: string[]; author: GitHubCommitAuthor },
-    installationToken: string,
+    writeToken: WriteToken<'commit'>,
   ): Promise<string> {
     const response = await fetchImpl(`https://api.github.com/repos/${owner}/${name}/git/commits`, {
       method: 'POST',
-      headers: { ...authHeaders(installationToken), 'Content-Type': 'application/json' },
+      headers: { ...authHeaders(writeToken), 'Content-Type': 'application/json' },
       body: JSON.stringify({
         message: params.message,
         tree: params.treeSha,
@@ -547,7 +560,7 @@ export function createGitHubClient(fetchImpl: typeof fetch = fetch): GitHubClien
     owner: string,
     name: string,
     branch: string,
-    installationToken: string,
+    installationToken: InstallationToken,
   ): Promise<string | null> {
     const response = await fetchImpl(
       `https://api.github.com/repos/${owner}/${name}/git/refs/heads/${encodeURIComponent(branch)}`,
@@ -567,11 +580,11 @@ export function createGitHubClient(fetchImpl: typeof fetch = fetch): GitHubClien
     name: string,
     branch: string,
     commitSha: string,
-    installationToken: string,
+    writeToken: WriteToken<'branch'>,
   ): Promise<void> {
     const response = await fetchImpl(`https://api.github.com/repos/${owner}/${name}/git/refs`, {
       method: 'POST',
-      headers: { ...authHeaders(installationToken), 'Content-Type': 'application/json' },
+      headers: { ...authHeaders(writeToken), 'Content-Type': 'application/json' },
       body: JSON.stringify({ ref: `refs/heads/${branch}`, sha: commitSha }),
     });
     if (!response.ok) {
@@ -597,11 +610,11 @@ export function createGitHubClient(fetchImpl: typeof fetch = fetch): GitHubClien
     owner: string,
     name: string,
     params: { title: string; body: string; head: string; base: string },
-    installationToken: string,
+    writeToken: WriteToken<'pull_request'>,
   ): Promise<GitHubPullRequestSummary> {
     const response = await fetchImpl(`https://api.github.com/repos/${owner}/${name}/pulls`, {
       method: 'POST',
-      headers: { ...authHeaders(installationToken), 'Content-Type': 'application/json' },
+      headers: { ...authHeaders(writeToken), 'Content-Type': 'application/json' },
       body: JSON.stringify({
         title: params.title,
         body: params.body,
@@ -626,7 +639,7 @@ export function createGitHubClient(fetchImpl: typeof fetch = fetch): GitHubClien
     owner: string,
     name: string,
     number: number,
-    installationToken: string,
+    installationToken: InstallationToken,
   ): Promise<GitHubPullRequestSummary> {
     const response = await fetchImpl(
       `https://api.github.com/repos/${owner}/${name}/pulls/${number}`,
@@ -649,7 +662,7 @@ export function createGitHubClient(fetchImpl: typeof fetch = fetch): GitHubClien
     owner: string,
     name: string,
     branch: string,
-    installationToken: string,
+    installationToken: InstallationToken,
   ): Promise<GitHubPullRequestSummary[]> {
     const response = await fetchImpl(
       `https://api.github.com/repos/${owner}/${name}/pulls?state=open&head=${encodeURIComponent(`${owner}:${branch}`)}`,

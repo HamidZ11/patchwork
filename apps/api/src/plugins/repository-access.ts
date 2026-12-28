@@ -23,10 +23,14 @@ declare module 'fastify' {
   }
 }
 
-/** Builds a preHandler for a route whose `:id` names a record of the given kind. */
+/**
+ * Builds a preHandler for a route whose `:id` names a record of the given
+ * kind. The level has no default, so a route that acts on a repository cannot
+ * end up asking only for read access by leaving it out.
+ */
 export type RequireRepositoryAccess = (
   resource: RepositoryResource,
-  level?: 'read' | 'write',
+  level: 'read' | 'write',
 ) => (request: FastifyRequest, reply: FastifyReply) => Promise<void>;
 
 /**
@@ -47,36 +51,35 @@ export function createRequireRepositoryAccess(deps: {
   githubClient: GitHubClient;
   githubAppAuth: GitHubAppAuth;
 }): RequireRepositoryAccess {
-  return (resource, level = 'read') =>
-    async (request, reply) => {
-      const { id } = request.params as { id: string };
-      const repositoryId = await repositoryIdOf(deps.db, resource, id);
-      const access = repositoryId
-        ? (
-            await checkRepositoryAccess(deps, request.user!.id, [repositoryId], {
-              fresh: level === 'write',
-            })
-          ).get(repositoryId)
-        : 'denied';
+  return (resource, level) => async (request, reply) => {
+    const { id } = request.params as { id: string };
+    const repositoryId = await repositoryIdOf(deps.db, resource, id);
+    const access = repositoryId
+      ? (
+          await checkRepositoryAccess(deps, request.user!.id, [repositoryId], {
+            fresh: level === 'write',
+          })
+        ).get(repositoryId)
+      : 'denied';
 
-      if (access === 'unavailable') {
-        request.log.warn({ repositoryId }, 'refused access: GitHub did not confirm it');
-        return sendAccessUnavailable(reply);
-      }
-      if (access !== 'write' && access !== 'read') {
-        return reply
-          .status(404)
-          .send({ error: 'Not Found', message: `${RESOURCE_LABEL[resource]} not found.` });
-      }
-      if (level === 'write' && access !== 'write') {
-        return reply.status(403).send({
-          error: 'Forbidden',
-          message:
-            'This needs write access to the repository on GitHub. You have read access, so you can view, analyse and explain it.',
-        });
-      }
-      request.canWriteRepository = access === 'write';
-    };
+    if (access === 'unavailable') {
+      request.log.warn({ repositoryId }, 'refused access: GitHub did not confirm it');
+      return sendAccessUnavailable(reply);
+    }
+    if (access !== 'write' && access !== 'read') {
+      return reply
+        .status(404)
+        .send({ error: 'Not Found', message: `${RESOURCE_LABEL[resource]} not found.` });
+    }
+    if (level === 'write' && access !== 'write') {
+      return reply.status(403).send({
+        error: 'Forbidden',
+        message:
+          'This needs write access to the repository on GitHub. You have read access, so you can view, analyse and explain it.',
+      });
+    }
+    request.canWriteRepository = access === 'write';
+  };
 }
 
 export function sendAccessUnavailable(reply: FastifyReply): FastifyReply {

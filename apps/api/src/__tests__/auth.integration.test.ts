@@ -2,6 +2,7 @@ import { afterAll, describe, expect, it } from 'vitest';
 import { eq } from 'drizzle-orm';
 import { loadEnv } from '@patchwork/config';
 import { createDbClient, schema, type DbClient } from '@patchwork/db';
+import type { UserAccessToken } from '@patchwork/github';
 import { buildApp } from '../app.js';
 import { fakeGitHubClient, testAppDeps, uniqueGithubId as uniqueGithubUserId } from './fixtures.js';
 
@@ -28,7 +29,7 @@ describe('GET /auth/github/callback (real database)', () => {
   it('upserts a user, creates a session, and redirects to /repositories', async () => {
     const githubUserId = uniqueGithubUserId();
     const githubClient = fakeGitHubClient({
-      exchangeOAuthCode: async () => 'fake-user-token',
+      exchangeOAuthCode: async () => 'fake-user-token' as UserAccessToken,
       getAuthenticatedUser: async () => ({ id: githubUserId, login: 'octocat', avatarUrl: null }),
     });
     const app = buildApp(testAppDeps({ db, githubClient, webAppUrl: 'http://localhost:3000' }));
@@ -67,7 +68,7 @@ describe('GET /auth/github/callback (real database)', () => {
     const githubUserId = uniqueGithubUserId();
     const pendingInstallationId = uniqueGithubUserId();
     const githubClient = fakeGitHubClient({
-      exchangeOAuthCode: async () => 'fake-user-token',
+      exchangeOAuthCode: async () => 'fake-user-token' as UserAccessToken,
       getAuthenticatedUser: async () => ({ id: githubUserId, login: 'octocat', avatarUrl: null }),
       // GitHub lists no installation for this user, so the pending one could
       // only be connected by trusting the leftover cookie.
@@ -109,7 +110,7 @@ describe('GET /auth/github/callback (real database)', () => {
   it('upserting the same GitHub user twice results in one user row (idempotent login)', async () => {
     const githubUserId = uniqueGithubUserId();
     const githubClient = fakeGitHubClient({
-      exchangeOAuthCode: async () => 'fake-user-token',
+      exchangeOAuthCode: async () => 'fake-user-token' as UserAccessToken,
       getAuthenticatedUser: async () => ({ id: githubUserId, login: 'octocat', avatarUrl: null }),
     });
     const app = buildApp(testAppDeps({ db, githubClient }));
@@ -143,7 +144,7 @@ describe('GET /auth/github/callback (real database)', () => {
   it('sets the session cookie without Secure under a development-like cookie policy', async () => {
     const githubUserId = uniqueGithubUserId();
     const githubClient = fakeGitHubClient({
-      exchangeOAuthCode: async () => 'fake-user-token',
+      exchangeOAuthCode: async () => 'fake-user-token' as UserAccessToken,
       getAuthenticatedUser: async () => ({ id: githubUserId, login: 'octocat', avatarUrl: null }),
     });
     const app = buildApp(
@@ -173,7 +174,7 @@ describe('GET /auth/github/callback (real database)', () => {
   it('sets the session cookie with Secure under a production-like cookie policy', async () => {
     const githubUserId = uniqueGithubUserId();
     const githubClient = fakeGitHubClient({
-      exchangeOAuthCode: async () => 'fake-user-token',
+      exchangeOAuthCode: async () => 'fake-user-token' as UserAccessToken,
       getAuthenticatedUser: async () => ({ id: githubUserId, login: 'octocat', avatarUrl: null }),
     });
     const app = buildApp(

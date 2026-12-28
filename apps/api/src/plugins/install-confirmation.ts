@@ -14,7 +14,7 @@ const PENDING_INSTALLATION_COOKIE = 'gh_pending_installation';
  * That is deliberate and safe: the id was caller-supplied to begin with, and
  * nothing here trusts it -- the only thing that decides whether it gets
  * connected is GitHub's answer for the signed-in user's own token (see
- * github/installations.ts's userCanAccessInstallation). The state cookie
+ * github/installations.ts's confirmInstallationAccess). The state cookie
  * does the usual job: it proves the callback is completing a round trip this
  * same browser started.
  */

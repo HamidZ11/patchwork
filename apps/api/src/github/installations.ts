@@ -3,6 +3,7 @@ import type {
   GitHubClient,
   GitHubInstallationInfo,
   GitHubRepository,
+  UserAccessToken,
 } from '@patchwork/github';
 
 export interface InstallationSyncResult {
@@ -11,10 +12,28 @@ export interface InstallationSyncResult {
   repositories: GitHubRepository[];
 }
 
+declare const confirmed: unique symbol;
+
 /**
- * Does GitHub confirm that this specific person can access this
- * installation? Asked with the person's own user access token, because that
- * is the only credential whose answer depends on who is asking:
+ * An installation id that GitHub itself listed for the person connecting it.
+ * syncInstallation takes nothing else, so an id read from a request cannot
+ * be connected without going through one of the two functions below.
+ */
+export type ConfirmedInstallationId = number & { readonly [confirmed]: true };
+
+/** Every installation GitHub lists for the person behind this token. */
+export async function listConfirmedInstallationIds(
+  userAccessToken: UserAccessToken,
+  deps: { client: GitHubClient },
+): Promise<ConfirmedInstallationId[]> {
+  return (await deps.client.listUserInstallationIds(userAccessToken)) as ConfirmedInstallationId[];
+}
+
+/**
+ * The installation id, if GitHub confirms that this specific person can
+ * access this installation; otherwise null. Asked with the person's own user
+ * access token, because that is the only credential whose answer depends on
+ * who is asking:
  *
  *   1. the token must belong to the GitHub account the Patchwork session
  *      belongs to (`expectedGitHubUserId`) -- otherwise a browser signed in
@@ -23,28 +42,30 @@ export interface InstallationSyncResult {
  *
  * The token goes out of scope with the caller. It is never returned, persisted or logged.
  */
-export async function userCanAccessInstallation(
-  params: { installationId: number; userAccessToken: string; expectedGitHubUserId: number },
+export async function confirmInstallationAccess(
+  params: {
+    installationId: number;
+    userAccessToken: UserAccessToken;
+    expectedGitHubUserId: number;
+  },
   deps: { client: GitHubClient },
-): Promise<boolean> {
+): Promise<ConfirmedInstallationId | null> {
   const profile = await deps.client.getAuthenticatedUser(params.userAccessToken);
-  if (profile.id !== params.expectedGitHubUserId) return false;
+  if (profile.id !== params.expectedGitHubUserId) return null;
 
-  const accessibleInstallationIds = await deps.client.listUserInstallationIds(
-    params.userAccessToken,
-  );
-  return accessibleInstallationIds.includes(params.installationId);
+  const accessible = await listConfirmedInstallationIds(params.userAccessToken, deps);
+  return accessible.find((id) => id === params.installationId) ?? null;
 }
 
 /**
  * Fetches an installation's account details and the repositories in it that
- * this user can access. Callers must already know GitHub lists the
- * installation for this user: the App-JWT lookup here succeeds for any
- * installation of the App. Orchestration only — no DB access, no HTTP
- * request/response shaping.
+ * this user can access. Only for an installation GitHub lists for this user,
+ * which is what ConfirmedInstallationId means: the App-JWT lookup here
+ * succeeds for any installation of the App. Orchestration only — no DB
+ * access, no HTTP request/response shaping.
  */
 export async function syncInstallation(
-  params: { installationId: number; userAccessToken: string },
+  params: { installationId: ConfirmedInstallationId; userAccessToken: UserAccessToken },
   deps: { client: GitHubClient; appAuth: GitHubAppAuth },
 ): Promise<InstallationSyncResult> {
   const appToken = await deps.appAuth.getAppToken();

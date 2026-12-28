@@ -101,7 +101,7 @@ export function registerExplanationsRoutes(
 ): void {
   app.post<{ Params: { id: string } }>(
     '/impact-assessments/:id/explanation',
-    { preHandler: [requireAuth, deps.requireRepositoryAccess('impactAssessment')] },
+    { preHandler: [requireAuth, deps.requireRepositoryAccess('impactAssessment', 'read')] },
     async (request, reply) => {
       const context = await explainableContext(deps, request.user!.id, request.params.id, reply);
       if (!context) return reply;
@@ -148,7 +148,7 @@ export function registerExplanationsRoutes(
    */
   app.post<{ Params: { id: string } }>(
     '/impact-assessments/:id/explanation/follow-ups',
-    { preHandler: [requireAuth, deps.requireRepositoryAccess('impactAssessment')] },
+    { preHandler: [requireAuth, deps.requireRepositoryAccess('impactAssessment', 'read')] },
     async (request, reply) => {
       const parsed = followUpRequestSchema.safeParse(request.body ?? {});
       if (!parsed.success) {

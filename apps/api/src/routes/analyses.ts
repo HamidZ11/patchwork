@@ -30,7 +30,7 @@ export interface AnalysesRoutesDeps {
 export function registerAnalysesRoutes(app: FastifyInstance, deps: AnalysesRoutesDeps): void {
   app.post<{ Params: { id: string } }>(
     '/repositories/:id/analyses',
-    { preHandler: [requireAuth, deps.requireRepositoryAccess('repository')] },
+    { preHandler: [requireAuth, deps.requireRepositoryAccess('repository', 'read')] },
     async (request, reply) => {
       const repository = await getRepositoryForUser(deps.db, request.user!.id, request.params.id);
       if (!repository) {

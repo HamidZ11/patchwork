@@ -11,6 +11,7 @@ import type {
   GitHubInstallationInfo,
   GitHubRepository,
   GitHubUserProfile,
+  UserAccessToken,
 } from '@patchwork/github';
 import { fakeGitHubAppAuth, fakeGitHubClient, testAppDeps, uniqueGithubId } from './fixtures.js';
 
@@ -63,7 +64,7 @@ describe('github install flow (real database)', () => {
     overrides: Partial<GitHubClient> = {},
   ): GitHubClient {
     return fakeGitHubClient({
-      exchangeOAuthCode: async () => 'fake-user-access-token',
+      exchangeOAuthCode: async () => 'fake-user-access-token' as UserAccessToken,
       getAuthenticatedUser: async () => profile,
       listUserInstallationIds: async () => accessibleInstallationIds,
       ...overrides,
@@ -399,7 +400,7 @@ describe('github install flow (real database)', () => {
           userCanWrite: true,
         },
       ],
-      exchangeOAuthCode: async () => 'attacker-user-token',
+      exchangeOAuthCode: async () => 'attacker-user-token' as UserAccessToken,
       getAuthenticatedUser: async () => attacker.githubProfile,
       // What GitHub answers for the attacker's own token: they can access
       // no installation of this App.

@@ -1,8 +1,13 @@
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import type { Database } from '@patchwork/db';
-import type { GitHubAppAuth, GitHubClient } from '@patchwork/github';
+import type { GitHubAppAuth, GitHubClient, UserAccessToken } from '@patchwork/github';
 import { getGitHubUserIdForUser } from '../auth/users.js';
-import { syncInstallation, userCanAccessInstallation } from '../github/installations.js';
+import {
+  confirmInstallationAccess,
+  listConfirmedInstallationIds,
+  syncInstallation,
+  type ConfirmedInstallationId,
+} from '../github/installations.js';
 import { checkRepositoryAccess } from '../github/repository-access.js';
 import {
   getRepositoriesForUser,
@@ -43,7 +48,11 @@ export interface InstallConfirmationDeps {
 
 async function connectInstallation(
   deps: Pick<InstallConfirmationDeps, 'db' | 'githubClient' | 'githubAppAuth'>,
-  params: { installationId: number; userAccessToken: string; userId: string },
+  params: {
+    installationId: ConfirmedInstallationId;
+    userAccessToken: UserAccessToken;
+    userId: string;
+  },
 ): Promise<void> {
   const { installation, repositories } = await syncInstallation(params, {
     client: deps.githubClient,
@@ -70,10 +79,12 @@ async function connectInstallation(
 export async function refreshInstallationsForUser(
   request: FastifyRequest,
   deps: Pick<InstallConfirmationDeps, 'db' | 'githubClient' | 'githubAppAuth'>,
-  params: { userAccessToken: string; userId: string },
+  params: { userAccessToken: UserAccessToken; userId: string },
 ): Promise<void> {
   try {
-    const ids = await deps.githubClient.listUserInstallationIds(params.userAccessToken);
+    const ids = await listConfirmedInstallationIds(params.userAccessToken, {
+      client: deps.githubClient,
+    });
     for (const installationId of ids) {
       try {
         await connectInstallation(deps, { installationId, ...params });
@@ -121,11 +132,11 @@ export async function completeInstallConfirmation(
       clientSecret: deps.githubClientSecret,
       code,
     });
-    const permitted = await userCanAccessInstallation(
+    const confirmedInstallationId = await confirmInstallationAccess(
       { installationId, userAccessToken, expectedGitHubUserId: sessionGitHubUserId },
       { client: deps.githubClient },
     );
-    if (!permitted) {
+    if (confirmedInstallationId === null) {
       request.log.warn(
         { installationId, userId: request.user.id },
         'refused to connect an installation GitHub does not confirm this user can access',
@@ -134,7 +145,7 @@ export async function completeInstallConfirmation(
     }
 
     await connectInstallation(deps, {
-      installationId,
+      installationId: confirmedInstallationId,
       userAccessToken,
       userId: request.user.id,
     });

@@ -3,7 +3,14 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { withExtractedArchiveForVerification } from '@patchwork/archive';
-import { askRepositoryPermission, type GitHubAppAuth, type GitHubClient } from '@patchwork/github';
+import {
+  askRepositoryPermission,
+  type GitHubAppAuth,
+  type GitHubClient,
+  type InstallationToken,
+  type WriteStep,
+  type WriteToken,
+} from '@patchwork/github';
 import { resolveBotIdentity } from './bot-identity.js';
 import { classifyGitHubError } from './classify.js';
 import { deriveBranchName, deriveCommitMessage, derivePrBody, derivePrTitle } from './policy.js';
@@ -141,18 +148,27 @@ function reVerifyEligibility(
 }
 
 /**
- * Null if GitHub confirms, now, that the person who asked for this pull
- * request can write to the repository; otherwise the outcome to stop with.
- * The API checked this when the request was queued, but any amount of time
- * can pass before the worker gets here, so it is asked again immediately
- * before each step that writes. Never cached.
+ * A token for `step` if GitHub confirms, now, that the person who asked for
+ * this pull request can write to the repository; otherwise the outcome to
+ * stop with. This is the only place a WriteToken is made, and every GitHub
+ * call that writes needs one for its own step. The API checked this when the
+ * request was queued, but any amount of time can pass before the worker gets
+ * here, so it is asked again immediately before each step that writes. Never
+ * cached.
  */
-async function refuseUnlessRequesterCanWrite(
+async function confirmRequesterCanWrite<Step extends WriteStep>(
+  _step: Step,
   context: PublishContext,
   deps: PublishDeps,
+  installationToken: InstallationToken,
   written: { branchName: string; commitSha: string } | null = null,
-): Promise<PublishOutcome | null> {
-  const stop = (outcome: PublishOutcome): PublishOutcome => ({ ...outcome, ...written });
+): Promise<
+  { kind: 'confirmed'; token: WriteToken<Step> } | { kind: 'refused'; outcome: PublishOutcome }
+> {
+  const stop = (outcome: PublishOutcome) => ({
+    kind: 'refused' as const,
+    outcome: { ...outcome, ...written },
+  });
   const { requestedBy, repositoryFullName } = context;
   if (requestedBy === null) {
     return stop(
@@ -177,7 +193,7 @@ async function refuseUnlessRequesterCanWrite(
   );
   switch (permission) {
     case 'write':
-      return null;
+      return { kind: 'confirmed', token: installationToken as WriteToken<Step> };
     case 'unavailable':
       return stop(
         failed(
@@ -208,7 +224,7 @@ async function buildNewCommit(
   context: PublishContext,
   diff: string,
   deps: PublishDeps,
-  installationToken: string,
+  installationToken: InstallationToken,
 ): Promise<{ kind: 'ok'; commitSha: string } | { kind: 'failed'; outcome: PublishOutcome }> {
   const downloadDir = await mkdtemp(join(tmpdir(), 'patchwork-pr-download-'));
   const archivePath = join(downloadDir, 'archive.tar.gz');
@@ -262,8 +278,8 @@ async function buildNewCommit(
     await rm(downloadDir, { recursive: true, force: true });
   }
 
-  const refusal = await refuseUnlessRequesterCanWrite(context, deps);
-  if (refusal) return { kind: 'failed', outcome: refusal };
+  const permission = await confirmRequesterCanWrite('commit', context, deps, installationToken);
+  if (permission.kind === 'refused') return { kind: 'failed', outcome: permission.outcome };
 
   try {
     const baseTreeSha = await deps.githubClient.getCommitTreeSha(
@@ -279,7 +295,7 @@ async function buildNewCommit(
         context.repositoryOwner,
         context.repositoryName,
         Buffer.from(content, 'utf-8').toString('base64'),
-        installationToken,
+        permission.token,
       );
       entries.push({ path, blobSha });
     }
@@ -289,7 +305,7 @@ async function buildNewCommit(
       context.repositoryName,
       baseTreeSha,
       entries,
-      installationToken,
+      permission.token,
     );
 
     const author = await resolveBotIdentity(deps.githubClient, deps.appSlug);
@@ -302,7 +318,7 @@ async function buildNewCommit(
         parentShas: [context.analysedCommitSha],
         author,
       },
-      installationToken,
+      permission.token,
     );
 
     return { kind: 'ok', commitSha };
@@ -329,7 +345,7 @@ export async function publishPullRequest(
   if (eligibility.kind === 'refused') return refused('POLICY_REFUSAL', eligibility.reason);
   const { diff } = eligibility;
 
-  let installationToken: string;
+  let installationToken: InstallationToken;
   try {
     installationToken = await deps.githubAppAuth.getInstallationToken(context.githubInstallationId);
   } catch (error) {
@@ -415,8 +431,8 @@ export async function publishPullRequest(
       commitSha = built.commitSha;
     }
 
-    const refusal = await refuseUnlessRequesterCanWrite(context, deps);
-    if (refusal) return refusal;
+    const permission = await confirmRequesterCanWrite('branch', context, deps, installationToken);
+    if (permission.kind === 'refused') return permission.outcome;
 
     try {
       await deps.githubClient.createBranchRef(
@@ -424,7 +440,7 @@ export async function publishPullRequest(
         context.repositoryName,
         branchName,
         commitSha,
-        installationToken,
+        permission.token,
       );
     } catch (error) {
       const { category, reason } = classifyGitHubError(error, 'branch_ref');
@@ -447,8 +463,14 @@ export async function publishPullRequest(
       return opened(branchName, commitSha, existing.number, existing.url);
     }
 
-    const refusal = await refuseUnlessRequesterCanWrite(context, deps, { branchName, commitSha });
-    if (refusal) return refusal;
+    const permission = await confirmRequesterCanWrite(
+      'pull_request',
+      context,
+      deps,
+      installationToken,
+      { branchName, commitSha },
+    );
+    if (permission.kind === 'refused') return permission.outcome;
 
     const created = await deps.githubClient.createPullRequest(
       context.repositoryOwner,
@@ -459,7 +481,7 @@ export async function publishPullRequest(
         head: branchName,
         base: context.defaultBranch,
       },
-      installationToken,
+      permission.token,
     );
     return opened(branchName, commitSha, created.number, created.url);
   } catch (error) {

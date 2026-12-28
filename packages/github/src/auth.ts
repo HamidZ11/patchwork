@@ -1,4 +1,5 @@
 import { createAppAuth } from '@octokit/auth-app';
+import type { AppToken, InstallationToken } from './tokens.js';
 
 export interface GitHubAppAuthConfig {
   appId: number;
@@ -8,8 +9,8 @@ export interface GitHubAppAuthConfig {
 }
 
 export interface GitHubAppAuth {
-  getAppToken: () => Promise<string>;
-  getInstallationToken: (installationId: number) => Promise<string>;
+  getAppToken: () => Promise<AppToken>;
+  getInstallationToken: (installationId: number) => Promise<InstallationToken>;
 }
 
 /**
@@ -30,11 +31,11 @@ export function createGitHubAppAuth(config: GitHubAppAuthConfig): GitHubAppAuth 
   return {
     getAppToken: async () => {
       const result = await auth({ type: 'app' });
-      return result.token;
+      return result.token as AppToken;
     },
     getInstallationToken: async (installationId: number) => {
       const result = await auth({ type: 'installation', installationId });
-      return result.token;
+      return result.token as InstallationToken;
     },
   };
 }

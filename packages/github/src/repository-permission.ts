@@ -1,5 +1,6 @@
 import type { GitHubAppAuth } from './auth.js';
 import { GitHubApiError, type GitHubClient } from './client.js';
+import type { InstallationToken } from './tokens.js';
 
 /** GitHub not answering in this long counts as GitHub being unreachable. */
 const GITHUB_ANSWER_TIMEOUT_MS = 8_000;
@@ -49,7 +50,7 @@ async function ask(
   deps: Parameters<typeof askRepositoryPermission>[0],
   question: RepositoryPermissionQuestion,
 ): Promise<RepositoryPermission> {
-  let token: string;
+  let token: InstallationToken;
   try {
     token = await deps.getInstallationToken(question.githubInstallationId);
   } catch (error) {
