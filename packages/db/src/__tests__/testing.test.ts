@@ -40,16 +40,29 @@ describe('test databases', () => {
     expect(await connect(url).db.select().from(schema.users)).toEqual([]);
   });
 
-  it('refuses to empty a database that is not a test database', async () => {
+  it('refuses to empty the database it was given, and leaves it alone', async () => {
     const before = await connect(DATABASE_URL).db.execute(
       sql`select oid from pg_database where datname = current_database()`,
     );
 
-    await expect(createEmptyTestDatabase(DATABASE_URL)).rejects.toThrow('not a test database');
+    await expect(createEmptyTestDatabase(DATABASE_URL)).rejects.toThrow('refusing to empty');
 
     const after = await connect(DATABASE_URL).db.execute(
       sql`select oid from pg_database where datname = current_database()`,
     );
     expect(after.rows).toEqual(before.rows);
+  });
+
+  it.each([
+    ['a remote host with "test" in its name', 'db.test.example', 'patchwork_test_api'],
+    ['a host that only starts with localhost', 'localhost.test.example', 'patchwork_test_api'],
+    ['a remote host given as a parameter', 'localhost', 'patchwork_test_api?host=db.test.example'],
+    ['a name that only looks like one of ours', 'localhost', 'customers_test_api'],
+    ['a longer version of one of our names', 'localhost', 'patchwork_test_api_old'],
+  ])('refuses %s', async (_label, host, database) => {
+    const refusal = createEmptyTestDatabase(`postgresql://me:secret@${host}:1/${database}`);
+
+    await expect(refusal).rejects.toThrow('refusing to empty');
+    await expect(refusal).rejects.not.toThrow('secret');
   });
 });

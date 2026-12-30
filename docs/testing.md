@@ -165,13 +165,15 @@ test`, asserting `falseNotAffectedSafetyFailures === 0` and
 
 ### Test isolation
 
-- `apps/api` and `apps/worker` each run against their own database, named after
-  the one in `DATABASE_URL` (`patchwork_test_api`, `patchwork_test_worker`).
-  It is dropped, recreated and migrated at the start of every run, so the
-  database user must be allowed to create databases. Claiming a job takes the
+- `apps/api` and `apps/worker` each run against their own database
+  (`patchwork_test_api`, `patchwork_test_worker`) on the server in
+  `DATABASE_URL`. It is dropped, recreated and migrated at the start of every
+  run, so the database user must be allowed to create databases. Claiming a job takes the
   oldest `PENDING` row in the whole table, so suites sharing one database take
   each other's jobs, and a job left by a failed run breaks the next one. The
-  helper is `packages/db/src/testing.ts`.
+  helper is `packages/db/src/testing.ts`. It refuses to empty anything except
+  those exact databases on `localhost`, so a `DATABASE_URL` that points at
+  another machine stops the run before any test starts.
 - Within a suite, each integration test that writes data uses unique ids and
   deletes what it inserted, so its files can run at the same time.
 - Migrations are idempotent (`drizzle-orm`'s migrator tracks applied

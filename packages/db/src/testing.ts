@@ -18,13 +18,38 @@ const migrationsFolder = path.resolve(
   'migrations',
 );
 
-const TEST_DATABASE_NAME = /^\w+_test_[a-z]+$/;
+const TEST_DATABASES = {
+  api: 'patchwork_test_api',
+  worker: 'patchwork_test_worker',
+  db: 'patchwork_test_db',
+} as const;
+
+// CI's PostgreSQL is a service container published on localhost, so it needs
+// no entry of its own.
+const LOCAL_HOSTS = ['localhost', '127.0.0.1', '::1'];
 
 /** The database `suite` uses, on the same server as the given one. */
-export function testDatabaseUrl(databaseUrl: string, suite: string): string {
+export function testDatabaseUrl(databaseUrl: string, suite: keyof typeof TEST_DATABASES): string {
   const url = new URL(databaseUrl);
-  url.pathname = `${url.pathname}_test_${suite}`;
+  url.pathname = `/${TEST_DATABASES[suite]}`;
   return url.toString();
+}
+
+/**
+ * Returns the name of the database `url` leads to, or throws unless it is one
+ * of ours on this machine. It asks the driver rather than reading the URL: a
+ * `?host=` parameter or PGHOST can send a "localhost" URL somewhere else.
+ */
+function requireLocalTestDatabase(url: string): string {
+  const { host, database } = new Client({ connectionString: url });
+  const isTestDatabase = Object.values(TEST_DATABASES).some((name) => name === database);
+  if (!database || !isTestDatabase || !LOCAL_HOSTS.includes(host)) {
+    throw new Error(
+      `refusing to empty database "${database}" on "${host}": only ` +
+        `${Object.values(TEST_DATABASES).join(', ')} on this machine may be emptied`,
+    );
+  }
+  return database;
 }
 
 /**
@@ -33,10 +58,7 @@ export function testDatabaseUrl(databaseUrl: string, suite: string): string {
  * leaves its job in the queue for the next run to pick up.
  */
 export async function createEmptyTestDatabase(url: string): Promise<void> {
-  const name = new URL(url).pathname.slice(1);
-  if (!TEST_DATABASE_NAME.test(name)) {
-    throw new Error(`refusing to empty "${name}": it is not a test database`);
-  }
+  const name = requireLocalTestDatabase(url);
 
   const serverUrl = new URL(url);
   serverUrl.pathname = '/postgres';
