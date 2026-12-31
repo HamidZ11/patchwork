@@ -115,6 +115,23 @@ describe('publishPullRequest', () => {
     expect(outcome.failureCategory).toBe('POLICY_REFUSAL');
   });
 
+  it.each<[string, Parameters<typeof fixtureContext>[0], RegExp]>([
+    ['the fix was not prepared', { patchAttemptStatus: 'REFUSED' }, /prepare the fix again/i],
+    ['the fix changes nothing', { diff: null }, /prepare the fix again/i],
+    ['the verification failed', { verificationRunStatus: 'FAILED' }, /verify the fix again/i],
+    ['the check results are lost', { postconditionChecks: null }, /prepare the fix again/i],
+    ['the verification record is lost', { verificationDiffSha256: null }, /verify the fix again/i],
+    ['the fix is not the verified one', { verificationDiffSha256: 'x' }, /verify the fix again/i],
+    ['a file may not be published', { changedFiles: ['package.json'] }, /package\.json.*by hand/i],
+  ])('says what to do next when it refuses because %s', async (_name, overrides, nextStep) => {
+    const repo = baseRepo();
+    const outcome = await publishPullRequest(fixtureContext(overrides), deps(repo));
+
+    expect(outcome).toMatchObject({ status: 'REFUSED', failureCategory: 'POLICY_REFUSAL' });
+    expect(outcome.failureReason).toMatch(nextStep);
+    expect(repo.prs).toHaveLength(0);
+  });
+
   it('refuses with POLICY_REFUSAL when the verified diff hash does not match', async () => {
     const repo = baseRepo();
     const outcome = await publishPullRequest(

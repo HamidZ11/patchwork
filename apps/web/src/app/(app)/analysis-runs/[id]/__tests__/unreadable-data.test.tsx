@@ -157,7 +157,9 @@ describe('publishing refused after the page was loaded', () => {
     vi.mocked(apiFetch).mockResolvedValue(Response.json({ code }, { status: 409 }));
     await userEvent.setup().click(screen.getByRole('button', { name: 'Create pull request' }));
     await waitFor(() =>
-      expect(redirect).toHaveBeenCalledWith(`/analysis-runs/run-1?error=${code}`),
+      expect(redirect).toHaveBeenCalledWith(
+        `/analysis-runs/run-1?error=${code}&change=assessment-1`,
+      ),
     );
     cleanup();
 

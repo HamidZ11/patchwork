@@ -59,7 +59,9 @@ export function registerPullRequestAttemptsRoutes(
 
       const eligibility = checkOfflineEligibility(verificationRun);
       if (eligibility.kind === 'refused') {
-        return reply.status(409).send({ error: 'Conflict', message: eligibility.reason });
+        return reply
+          .status(409)
+          .send({ error: 'Conflict', code: eligibility.code, message: eligibility.reason });
       }
       if (eligibility.kind === 'fix_checks_unreadable') {
         request.log.error(
@@ -117,6 +119,7 @@ export function registerPullRequestAttemptsRoutes(
           request.log.error({ err: error }, 'failed to check the previous pull request on GitHub');
           return reply.status(502).send({
             error: 'Bad Gateway',
+            code: 'pull_request_unconfirmed',
             message: 'Could not verify the previous pull request’s status on GitHub.',
           });
         }
@@ -129,6 +132,7 @@ export function registerPullRequestAttemptsRoutes(
 
         return reply.status(409).send({
           error: 'Conflict',
+          code: livePr.merged ? 'pull_request_merged' : 'pull_request_closed',
           message: `The previous Patchwork pull request (#${openedAttempt.githubPrNumber}) is no longer open (${livePr.merged ? 'merged' : 'closed'}). Publishing again is not supported yet.`,
           pullRequestAttempt: openedAttempt,
         });
@@ -155,6 +159,7 @@ export function registerPullRequestAttemptsRoutes(
             : `pull request #${assessmentOpened.githubPrNumber}`;
         return reply.status(409).send({
           error: 'Conflict',
+          code: 'already_published',
           message: `Patchwork already opened ${prLabel} for this change from an earlier patch attempt. Publishing a second pull request for the same assessment is not supported.`,
           pullRequestAttempt: assessmentOpened,
         });

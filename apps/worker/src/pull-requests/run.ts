@@ -96,6 +96,9 @@ function opened(
 }
 
 /**
+ * Every reason here ends with what to do next: they share one category, so
+ * the report cannot work it out from that.
+ *
  * Re-verifies every eligibility rule server-side, from freshly-read
  * persisted state -- defense in depth alongside the API's own offline
  * checks at enqueue time, since this is the actual point a GitHub write
@@ -114,22 +117,26 @@ function reVerifyEligibility(
         : `pull request #${assessmentOpenedPullRequest.githubPrNumber}`;
     return {
       kind: 'refused',
-      reason: `Patchwork already opened ${prLabel} for this change from an earlier patch attempt -- refusing to open a second pull request for the same assessment`,
+      reason: `Patchwork already opened ${prLabel} for this change from an earlier patch attempt, so it did not open a second one. Review that one instead.`,
     };
   }
   if (context.patchAttemptStatus !== 'GENERATED') {
     return {
       kind: 'refused',
-      reason: `patch attempt status is ${context.patchAttemptStatus}, not GENERATED -- nothing to publish`,
+      reason: `This fix was not prepared successfully (its status is ${context.patchAttemptStatus}), so nothing was published. Prepare the fix again, then verify it.`,
     };
   }
   if (!context.diff || context.changedFiles.length === 0) {
-    return { kind: 'refused', reason: 'patch attempt has no diff to publish' };
+    return {
+      kind: 'refused',
+      reason:
+        'This fix changes nothing, so nothing was published. Prepare the fix again, then verify it.',
+    };
   }
   if (context.verificationRunStatus !== 'PASSED') {
     return {
       kind: 'refused',
-      reason: `verification run status is ${context.verificationRunStatus}, not PASSED -- only a passed sandbox verification may authorize publication`,
+      reason: `This fix has not passed its sandbox verification (its status is ${context.verificationRunStatus}), so nothing was published. Verify the fix again.`,
     };
   }
   if (context.postconditionChecks === null) {
@@ -150,12 +157,16 @@ function reVerifyEligibility(
   if (context.verificationDiffSha256 !== actualDiffSha256) {
     return {
       kind: 'refused',
-      reason: 'the verified diff hash does not match the current patch attempt diff',
+      reason:
+        'This fix is not the one that was verified, so nothing was published. Verify the fix again.',
     };
   }
   for (const path of context.changedFiles) {
     if (FORBIDDEN_PATH_PATTERNS.some((pattern) => pattern.test(path))) {
-      return { kind: 'refused', reason: `${path} is a forbidden path for automatic publication` };
+      return {
+        kind: 'refused',
+        reason: `This fix changes ${path}, which Patchwork never publishes automatically. Make this change by hand, using the diff above.`,
+      };
     }
   }
   return { kind: 'ok', diff: context.diff };
@@ -385,7 +396,7 @@ export async function publishPullRequest(
   if (currentHeadSha !== context.analysedCommitSha) {
     return refused(
       'STALE_BASE',
-      `the repository's default branch has moved since this patch was analysed (analysed ${context.analysedCommitSha.slice(0, 7)}, current default branch is at ${currentHeadSha.slice(0, 7)}) -- re-analyse and re-verify before publishing`,
+      `The repository's default branch has moved since this fix was analysed (from ${context.analysedCommitSha.slice(0, 7)} to ${currentHeadSha.slice(0, 7)}), so nothing was published.`,
     );
   }
 

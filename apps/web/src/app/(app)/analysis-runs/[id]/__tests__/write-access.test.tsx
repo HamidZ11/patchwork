@@ -160,7 +160,10 @@ describe('report actions follow write access', () => {
       await renderReport({ viewerCanWrite: true, patchAttempts: [...patchAttempts] });
       vi.mocked(apiFetch).mockResolvedValue(Response.json({}, { status }));
       await user.click(screen.getByRole('button', { name }));
-      await waitFor(() => expect(redirect).toHaveBeenCalledWith(destination));
+      // A refused publish also goes back to the change it is about.
+      const change =
+        name === 'Create pull request' && destination.includes('?') ? '&change=assessment-1' : '';
+      await waitFor(() => expect(redirect).toHaveBeenCalledWith(destination + change));
       cleanup();
     }
   });

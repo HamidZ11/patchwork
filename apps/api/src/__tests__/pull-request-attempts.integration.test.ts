@@ -454,6 +454,92 @@ describe('pull request attempts (real database)', () => {
     });
   });
 
+  describe('every refusal says which one it is, so the report can explain it', () => {
+    async function refusalAfter(options: {
+      patch?: Partial<typeof schema.patchAttempts.$inferInsert>;
+      verificationStatus?: 'FAILED';
+      verifiedDiff?: string;
+      previousPullRequest?: () => Promise<{
+        number: number;
+        url: string;
+        state: 'open' | 'closed';
+        merged: boolean;
+      }>;
+    }) {
+      const { cookie, userId } = await createAuthenticatedUser();
+      const { repositoryId } = await connectRepository(userId);
+      const { patchAttemptId, diff } = await createGeneratedPatchAttempt(cookie, repositoryId);
+      const verificationRunId = await seedVerificationRun(patchAttemptId, {
+        status: options.verificationStatus ?? 'PASSED',
+        manifest: manifestFor(patchAttemptId, options.verifiedDiff ?? diff),
+      });
+      if (options.patch) {
+        await db.db
+          .update(schema.patchAttempts)
+          .set(options.patch)
+          .where(eq(schema.patchAttempts.id, patchAttemptId));
+      }
+      if (options.previousPullRequest) {
+        await db.db.insert(schema.pullRequestAttempts).values({
+          patchAttemptId,
+          verificationRunId,
+          status: 'OPENED',
+          githubPrNumber: 9,
+          githubPrUrl: 'https://github.com/octocat/hello-world/pull/9',
+        });
+      }
+      const app = buildApp(
+        testAppDeps({
+          db,
+          githubAppAuth: fakeGitHubAppAuth(),
+          githubClient: fakeGitHubClient({
+            ...everyoneCanWrite,
+            ...(options.previousPullRequest && { getPullRequest: options.previousPullRequest }),
+          }),
+        }),
+      );
+      const response = await app.inject({
+        method: 'POST',
+        url: `/verification-runs/${verificationRunId}/pull-requests`,
+        headers: { cookie },
+      });
+      const pending = await db.db
+        .select()
+        .from(schema.pullRequestAttempts)
+        .where(eq(schema.pullRequestAttempts.patchAttemptId, patchAttemptId));
+      expect(pending.filter((row) => row.status === 'PENDING')).toEqual([]);
+      await cleanupUser(userId);
+      return { status: response.statusCode, code: (response.json() as { code?: string }).code };
+    }
+    const previous = (merged: boolean) => async () => ({
+      number: 9,
+      url: 'https://github.com/octocat/hello-world/pull/9',
+      state: 'closed' as const,
+      merged,
+    });
+
+    it.each<[string, number, Parameters<typeof refusalAfter>[0]]>([
+      ['fix_not_prepared', 409, { patch: { status: 'REFUSED' } }],
+      ['verification_not_passed', 409, { verificationStatus: 'FAILED' }],
+      ['fix_has_no_changes', 409, { patch: { diff: null } }],
+      ['fix_changed_since_verified', 409, { verifiedDiff: 'a different diff' }],
+      ['forbidden_file', 409, { patch: { changedFiles: ['package.json'] } }],
+      ['pull_request_closed', 409, { previousPullRequest: previous(false) }],
+      ['pull_request_merged', 409, { previousPullRequest: previous(true) }],
+      [
+        'pull_request_unconfirmed',
+        502,
+        {
+          previousPullRequest: async () => {
+            throw new TypeError('fetch failed');
+          },
+        },
+      ],
+    ])('%s', async (code, status, options) => {
+      expect(await refusalAfter(options)).toEqual({ status, code });
+    });
+  });
+
   it('creates a PENDING pull request attempt for an eligible verification run', async () => {
     const { cookie, userId } = await createAuthenticatedUser();
     const { repositoryId } = await connectRepository(userId);
@@ -688,6 +774,7 @@ describe('pull request attempts (real database)', () => {
     const publishBody = publishResponse.json() as { message: string };
     expect(publishBody.message).toContain('#4');
     expect(publishBody.message).toContain('earlier patch attempt');
+    expect(publishBody).toMatchObject({ code: 'already_published' });
 
     // Refused, not enqueued: the later attempt has no pull request row at all.
     const laterPrRows = await db.db

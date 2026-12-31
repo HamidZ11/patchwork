@@ -125,7 +125,8 @@ export async function getVerificationRunForPublish(
  */
 export function checkOfflineEligibility(row: VerificationRunForPublish):
   | { kind: 'ok' }
-  | { kind: 'refused'; reason: string }
+  /** `code` tells the report which refusal this is, so it can explain it. */
+  | { kind: 'refused'; code: string; reason: string }
   /** The record of what was verified cannot be read, so nothing proves this
    * diff is the one that passed. */
   | { kind: 'verification_unreadable'; unreadableFields: string[] }
@@ -135,17 +136,23 @@ export function checkOfflineEligibility(row: VerificationRunForPublish):
   if (row.patchAttemptStatus !== 'GENERATED') {
     return {
       kind: 'refused',
+      code: 'fix_not_prepared',
       reason: `Patch attempt status is ${row.patchAttemptStatus}, not GENERATED -- nothing to publish.`,
     };
   }
   if (row.status !== 'PASSED') {
     return {
       kind: 'refused',
+      code: 'verification_not_passed',
       reason: `Verification run status is ${row.status}, not PASSED -- only a passed sandbox verification may authorize publishing.`,
     };
   }
   if (!row.diff || row.changedFiles.length === 0) {
-    return { kind: 'refused', reason: 'Patch attempt has no diff to publish.' };
+    return {
+      kind: 'refused',
+      code: 'fix_has_no_changes',
+      reason: 'Patch attempt has no diff to publish.',
+    };
   }
   if (!row.postconditionChecks.readable) {
     return {
@@ -163,12 +170,17 @@ export function checkOfflineEligibility(row: VerificationRunForPublish):
   if (row.manifest.value.patch.diffSha256 !== actualDiffSha256) {
     return {
       kind: 'refused',
+      code: 'fix_changed_since_verified',
       reason: 'The verified diff hash does not match the current patch attempt diff.',
     };
   }
   for (const path of row.changedFiles) {
     if (FORBIDDEN_PATH_PATTERNS.some((pattern) => pattern.test(path))) {
-      return { kind: 'refused', reason: `${path} is a forbidden path for automatic publication.` };
+      return {
+        kind: 'refused',
+        code: 'forbidden_file',
+        reason: `${path} is a forbidden path for automatic publication.`,
+      };
     }
   }
   return { kind: 'ok' };

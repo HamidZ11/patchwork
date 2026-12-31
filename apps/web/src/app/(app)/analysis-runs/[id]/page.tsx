@@ -3,7 +3,7 @@ import Link from 'next/link';
 import { notFound, redirect } from 'next/navigation';
 import { ArrowLeft, ChevronRight, ExternalLink } from 'lucide-react';
 import { apiFetch } from '@/lib/api';
-import { ErrorBanner, WarningNotice } from '@/components/error-banner';
+import { ErrorBanner, WarningNotice, hasErrorMessage } from '@/components/error-banner';
 import { FormSubmitButton } from '@/components/form-submit-button';
 import {
   ExplainAssessment,
@@ -227,21 +227,34 @@ const STATUS_LABEL: Record<AssessmentDetail['status'], string> = {
 /**
  * Where to go after an action that needs write access: back to the report,
  * naming the reason if the API refused it because GitHub did not confirm that
- * access, or because a saved record could not be read (either can change
- * between loading the page and pressing the button).
+ * access, which can change between loading the page and pressing the button.
  */
-async function reportAfter(response: Response, analysisRunId: string): Promise<string> {
+function reportAfter(response: Response, analysisRunId: string): string {
   const report = `/analysis-runs/${analysisRunId}`;
   if (response.status === 403) return `${report}?error=write_access_required`;
   if (response.status === 503) return `${report}?error=access_unconfirmed`;
-  if (response.status === 409) {
+  return report;
+}
+
+/**
+ * The same after publishing, except that no refusal is ever silent: one the
+ * API names is explained, and any other still says that nothing was published.
+ * It goes back to the change it is about, so what the reader is told to press
+ * is on screen.
+ */
+async function reportAfterPublishing(
+  response: Response,
+  analysisRunId: string,
+  assessmentId: string,
+): Promise<string> {
+  let report = reportAfter(response, analysisRunId);
+  if (response.ok) return report;
+  if (response.status !== 403 && response.status !== 503) {
     const body: unknown = await response.json().catch(() => null);
     const code = body && typeof body === 'object' && 'code' in body ? body.code : null;
-    if (code === 'verification_unreadable' || code === 'fix_checks_unreadable') {
-      return `${report}?error=${code}`;
-    }
+    report += `?error=${hasErrorMessage(code) ? code : 'publish_refused'}`;
   }
-  return report;
+  return `${report}&change=${encodeURIComponent(assessmentId)}`;
 }
 
 async function prepareFix(assessmentId: string, analysisRunId: string) {
@@ -249,7 +262,7 @@ async function prepareFix(assessmentId: string, analysisRunId: string) {
   const response = await apiFetch(`/impact-assessments/${assessmentId}/patch-attempts`, {
     method: 'POST',
   });
-  redirect(await reportAfter(response, analysisRunId));
+  redirect(reportAfter(response, analysisRunId));
 }
 
 async function verifyInSandbox(patchAttemptId: string, analysisRunId: string) {
@@ -257,7 +270,7 @@ async function verifyInSandbox(patchAttemptId: string, analysisRunId: string) {
   const response = await apiFetch(`/patch-attempts/${patchAttemptId}/verification-runs`, {
     method: 'POST',
   });
-  redirect(await reportAfter(response, analysisRunId));
+  redirect(reportAfter(response, analysisRunId));
 }
 
 /**
@@ -329,12 +342,16 @@ const FOLLOW_UP_SUGGESTIONS: Record<'AFFECTED' | 'UNCERTAIN', string[]> = {
   ],
 };
 
-async function createPullRequest(verificationRunId: string, analysisRunId: string) {
+async function createPullRequest(
+  verificationRunId: string,
+  analysisRunId: string,
+  assessmentId: string,
+) {
   'use server';
   const response = await apiFetch(`/verification-runs/${verificationRunId}/pull-requests`, {
     method: 'POST',
   });
-  redirect(await reportAfter(response, analysisRunId));
+  redirect(await reportAfterPublishing(response, analysisRunId, assessmentId));
 }
 
 function ExternalLinkIcon() {
@@ -827,6 +844,51 @@ function pullRequestStatusLabel(attempt: PullRequestAttempt): string {
   }
 }
 
+/**
+ * What to do about a publish that stopped, shown under its reason. Null when
+ * the worker's reason already says it (see reVerifyEligibility in apps/worker).
+ */
+function publishNextStep(attempt: PullRequestAttempt): string | null {
+  if (attempt.status !== 'REFUSED' && attempt.status !== 'FAILED') return null;
+  switch (attempt.failureCategory) {
+    case 'POLICY_REFUSAL':
+    case 'REQUESTER_ACCESS_UNCONFIRMED':
+      return null;
+    case 'STALE_BASE':
+      return 'Open the repository and analyse it again, then prepare a fix from its current code.';
+    case 'REQUESTER_NOT_PERMITTED':
+      return 'Someone with write access to the repository on GitHub can create the pull request.';
+    case 'GITHUB_PERMISSION_FAILURE':
+      return 'Check that the Patchwork GitHub App can still access this repository in your GitHub settings, then create the pull request again.';
+    case 'GITHUB_RULESET_FAILURE':
+      return 'Ask a repository admin to change the rules so Patchwork can create patchwork/ branches and pull requests, then create the pull request again.';
+    case 'BRANCH_COLLISION':
+      return 'Prepare the fix again to get a new branch name, then verify it.';
+    case 'PATCH_APPLICATION_FAILURE':
+      return 'Prepare the fix again, then verify it.';
+    case 'RATE_LIMITED':
+      return 'Wait a few minutes, then create the pull request again.';
+    default:
+      return 'Create the pull request again. If it keeps failing, make the change by hand using the diff in the candidate patch.';
+  }
+}
+
+/**
+ * Whether the last publish of this fix stopped and still stands in the way.
+ * Verifying it again clears that, except when the repository has moved on:
+ * the fix is then out of date however often it is verified.
+ */
+function publishStopped(attempt: PatchAttempt): boolean {
+  const publish = attempt.pullRequestAttempts[0];
+  if (publish?.status !== 'REFUSED' && publish?.status !== 'FAILED') return false;
+  const verification = attempt.verificationRuns[0];
+  return (
+    publish.failureCategory === 'STALE_BASE' ||
+    !verification ||
+    new Date(publish.createdAt) >= new Date(verification.createdAt)
+  );
+}
+
 type StageTone = 'neutral' | 'pending' | 'success' | 'failure';
 
 const STAGE_DOT_COLOR: Record<StageTone, string> = {
@@ -1025,13 +1087,16 @@ function ExistingAssessmentPullRequest({ attempt }: { attempt: PullRequestAttemp
 }
 
 function PullRequestSection({
+  assessmentId,
   analysisRunId,
   viewerCanWrite,
   latestVerificationRun,
   fixChecksLost,
   pullRequestAttempts,
   publishedForAssessment,
+  openRepositoryLink,
 }: {
+  assessmentId: string;
   analysisRunId: string;
   viewerCanWrite: boolean;
   latestVerificationRun: VerificationRun | undefined;
@@ -1045,6 +1110,8 @@ function PullRequestSection({
    * button would promise an action the server would reject.
    */
   publishedForAssessment: PullRequestAttempt | undefined;
+  /** Where the repository can be analysed again. */
+  openRepositoryLink: React.ReactNode;
 }) {
   const passedVerificationRunId =
     !fixChecksLost && latestVerificationRun && provesFix(latestVerificationRun)
@@ -1075,6 +1142,8 @@ function PullRequestSection({
     passedVerificationRunId !== null &&
     (!latest || (!isActive && latest.status !== 'OPENED'));
   const isOpened = latest?.status === 'OPENED';
+  // None once the change is published: the pull request above is the answer.
+  const nextStep = latest && !publishedForAssessment ? publishNextStep(latest) : null;
   const buttonVariant = !latest ? 'primary' : latest.status === 'REFUSED' ? 'quiet' : 'primary';
 
   return (
@@ -1097,7 +1166,14 @@ function PullRequestSection({
               <NeedsWriteAccess action="Creating a pull request" />
             )}
             {passedVerificationRunId && viewerCanWrite && (
-              <form action={createPullRequest.bind(null, passedVerificationRunId, analysisRunId)}>
+              <form
+                action={createPullRequest.bind(
+                  null,
+                  passedVerificationRunId,
+                  analysisRunId,
+                  assessmentId,
+                )}
+              >
                 <FormSubmitButton
                   label="Create pull request"
                   pendingLabel="Publishing…"
@@ -1123,7 +1199,14 @@ function PullRequestSection({
             </span>
             {canCreate && !viewerCanWrite && <NeedsWriteAccess action="Creating a pull request" />}
             {canCreate && passedVerificationRunId && viewerCanWrite && (
-              <form action={createPullRequest.bind(null, passedVerificationRunId, analysisRunId)}>
+              <form
+                action={createPullRequest.bind(
+                  null,
+                  passedVerificationRunId,
+                  analysisRunId,
+                  assessmentId,
+                )}
+              >
                 <FormSubmitButton
                   label="Create pull request"
                   pendingLabel="Publishing…"
@@ -1153,6 +1236,8 @@ function PullRequestSection({
               {latest.failureReason}
             </p>
           )}
+          {nextStep && <p className="text-xs leading-5 text-fg">{nextStep}</p>}
+          {nextStep && latest.failureCategory === 'STALE_BASE' && openRepositoryLink}
 
           {isOpened && (
             <div className="flex min-w-0 flex-col gap-3">
@@ -2243,6 +2328,13 @@ function NextAction({
           {viewerCanWrite ? 'Go to verification' : 'See verification'}
         </StageLink>
       );
+    } else if (provesFix(verification) && publishStopped(latestAttempt)) {
+      text = 'The last attempt to publish this fix did not go through.';
+      actions = (
+        <StageLink stage="07" variant="primary">
+          See why
+        </StageLink>
+      );
     } else if (provesFix(verification)) {
       text = viewerCanWrite
         ? 'The fix passed runtime verification and is ready to publish as a pull request.'
@@ -2385,11 +2477,13 @@ function AssessmentReport({
   commitSha,
   evidence,
   evidenceUnreadable,
+  openRepositoryLink,
 }: {
   assessment: AssessmentDetail;
   analysisRunId: string;
   viewerCanWrite: boolean;
   commitSha: string;
+  openRepositoryLink: React.ReactNode;
   /** Run-level applicability evidence (installed SDKs, account API version).
    * Applicability is decided from run-level facts plus this assessment's own
    * coverage, so Stage 02 needs both. */
@@ -2520,12 +2614,14 @@ function AssessmentReport({
             >
               {isGenerated && latestAttempt ? (
                 <PullRequestSection
+                  assessmentId={assessment.id}
                   analysisRunId={analysisRunId}
                   viewerCanWrite={viewerCanWrite}
                   latestVerificationRun={latestAttempt.verificationRuns[0]}
                   fixChecksLost={lostCheckResults(latestAttempt)}
                   pullRequestAttempts={latestAttempt.pullRequestAttempts}
                   publishedForAssessment={publishedForAssessment}
+                  openRepositoryLink={openRepositoryLink}
                 />
               ) : (
                 <Blocked reason="Requires a candidate fix" />
@@ -2726,10 +2822,11 @@ export default async function AnalysisRunPage({
   searchParams,
 }: {
   params: Promise<{ id: string }>;
-  searchParams: Promise<{ error?: string }>;
+  /** `change` is the assessment to open on, when an action was about one. */
+  searchParams: Promise<{ error?: string; change?: string }>;
 }) {
   const { id } = await params;
-  const { error } = await searchParams;
+  const { error, change } = await searchParams;
 
   const [runResponse, repositoriesResponse] = await Promise.all([
     apiFetch(`/analysis-runs/${id}`),
@@ -2765,6 +2862,14 @@ export default async function AnalysisRunPage({
       STATUS_ORDER[a.status] - STATUS_ORDER[b.status] || labelOrder(a).localeCompare(labelOrder(b)),
   );
   const installedSdks = analysisRun.evidence?.installedSdks ?? [];
+  const repositoryHref = repository
+    ? `/repositories/${encodeURIComponent(repository.id)}`
+    : '/repositories';
+  const openRepositoryLink = (
+    <Link href={repositoryHref} className={`${buttonVariantClassName.secondary} w-fit`}>
+      {repository ? 'Open the repository' : 'Open your repositories'}
+    </Link>
+  );
 
   // Each report is rendered here, on the server, and handed to the client
   // selector as an already-built element. Every `'use server'` action inside
@@ -2787,16 +2892,20 @@ export default async function AnalysisRunPage({
         commitSha={analysisRun.commitSha}
         evidence={analysisRun.evidence}
         evidenceUnreadable={analysisRun.evidenceUnreadable}
+        openRepositoryLink={openRepositoryLink}
       />
     ),
   }));
-  const defaultSelectedId = defaultSelectedAssessment(assessments)?.id ?? '';
+  const defaultSelectedId =
+    assessments.find((assessment) => assessment.id === change)?.id ??
+    defaultSelectedAssessment(assessments)?.id ??
+    '';
   const snapshot = <RunSnapshot analysisRun={analysisRun} installedSdks={installedSdks} />;
 
   return (
     <main className={PAGE_MAIN}>
       <Link
-        href={repository ? `/repositories/${encodeURIComponent(repository.id)}` : '/repositories'}
+        href={repositoryHref}
         className={`group max-w-full pl-2.5 ${buttonVariantClassName.primary}`}
       >
         <ArrowLeft
@@ -2827,14 +2936,7 @@ export default async function AnalysisRunPage({
             The saved Stripe details for this analysis cannot be read, so results that relied on
             them are shown as uncertain. Open the repository to analyse it again.
           </WarningNotice>
-          <Link
-            href={
-              repository ? `/repositories/${encodeURIComponent(repository.id)}` : '/repositories'
-            }
-            className={buttonVariantClassName.secondary}
-          >
-            {repository ? 'Open the repository' : 'Open your repositories'}
-          </Link>
+          {openRepositoryLink}
         </div>
       )}
 
