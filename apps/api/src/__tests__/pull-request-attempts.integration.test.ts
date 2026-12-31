@@ -3,6 +3,7 @@ import { afterAll, describe, expect, it } from 'vitest';
 import { and, eq } from 'drizzle-orm';
 import { loadEnv } from '@patchwork/config';
 import { createDbClient, schema, type DbClient } from '@patchwork/db';
+import type { VerificationManifest } from '@patchwork/db/stored-json';
 import { buildApp } from '../app.js';
 import { createSession } from '../auth/sessions.js';
 import { findOrCreateUserByGitHubProfile } from '../auth/users.js';
@@ -10,6 +11,7 @@ import type { GitHubInstallationInfo, GitHubRepository } from '@patchwork/github
 import { upsertInstallationAndRepositories } from '../github/persistence.js';
 import { STRIPE_BASIL_INVOICE_SUBSCRIPTION_RULE } from '../analysis/impact/rules/stripe-basil-invoice-subscription.js';
 import {
+  captureErrorLogs,
   everyoneCanWrite,
   fakeGitHubAppAuth,
   fakeGitHubClient,
@@ -214,10 +216,22 @@ describe('pull request attempts (real database)', () => {
     return row.id;
   }
 
-  function manifestFor(patchAttemptId: string, diff: string) {
+  function manifestFor(patchAttemptId: string, diff: string): VerificationManifest {
     return {
       version: 1,
+      workingDirectory: '.',
+      runtime: {
+        node: { version: '20', source: 'patchwork_default' },
+        packageManager: { name: 'npm', version: null },
+      },
       patch: { patchAttemptId, diffSha256: createHash('sha256').update(diff).digest('hex') },
+      installCommand: { executable: 'npm', args: ['ci'] },
+      commands: [{ kind: 'test', executable: 'npm', args: ['run', 'test'], timeoutMs: 60_000 }],
+      timeoutPolicy: { perCommandMs: 60_000, totalMs: 120_000 },
+      networkPolicy: {
+        install: { mode: 'allowlist', allowedHosts: ['registry.npmjs.org'] },
+        verify: { mode: 'deny-all' },
+      },
     };
   }
 
@@ -293,7 +307,7 @@ describe('pull request attempts (real database)', () => {
     const { repositoryId } = await connectRepository(userId);
     const { patchAttemptId } = await createGeneratedPatchAttempt(cookie, repositoryId);
     const verificationRunId = await seedVerificationRun(patchAttemptId, {
-      manifest: { version: 1, patch: { patchAttemptId, diffSha256: 'mismatched' } },
+      manifest: manifestFor(patchAttemptId, 'a different diff'),
     });
 
     const app = buildApp(testAppDeps({ db, githubClient: fakeGitHubClient(everyoneCanWrite) }));
@@ -305,6 +319,95 @@ describe('pull request attempts (real database)', () => {
 
     expect(response.statusCode).toBe(409);
     await cleanupUser(userId);
+  });
+
+  describe('when the saved verification record cannot be read', () => {
+    /** Each keeps the correct hash wherever it has one, so only the reading
+     * of the record stands between it and a pull request. */
+    const unreadable: [string, (manifest: VerificationManifest) => unknown][] = [
+      // The shape of the two rows left in the development database by an
+      // earlier version of this file: only `version` and `patch`.
+      ['only version and patch', ({ version, patch }) => ({ version, patch })],
+      ['a newer version', (manifest) => ({ ...manifest, version: 2 })],
+      ['not an object', () => 'customer-secret'],
+      ['nothing saved', () => null],
+    ];
+
+    it.each(unreadable)('refuses to publish: %s', async (_name, broken) => {
+      const { cookie, userId } = await createAuthenticatedUser();
+      const { repositoryId } = await connectRepository(userId);
+      const { patchAttemptId, diff } = await createGeneratedPatchAttempt(cookie, repositoryId);
+      const verificationRunId = await seedVerificationRun(patchAttemptId, {
+        manifest: broken(manifestFor(patchAttemptId, diff)),
+      });
+      const app = buildApp(testAppDeps({ db, githubClient: fakeGitHubClient(everyoneCanWrite) }));
+      const logged = captureErrorLogs(app);
+
+      const response = await app.inject({
+        method: 'POST',
+        url: `/verification-runs/${verificationRunId}/pull-requests`,
+        headers: { cookie },
+      });
+
+      expect(response.statusCode).toBe(409);
+      expect(response.json()).toMatchObject({
+        code: 'verification_unreadable',
+        message: 'The saved verification record cannot be read. Verify the fix again.',
+      });
+      const queued = await db.db
+        .select()
+        .from(schema.pullRequestAttempts)
+        .where(eq(schema.pullRequestAttempts.patchAttemptId, patchAttemptId));
+      expect(queued).toEqual([]);
+      expect(logged).toEqual([expect.stringContaining(verificationRunId)]);
+      expect(logged[0]).not.toContain('customer-secret');
+      await cleanupUser(userId);
+    });
+
+    it.each(unreadable)('the report loads and says so: %s', async (_name, broken) => {
+      const { cookie, userId } = await createAuthenticatedUser();
+      const { repositoryId } = await connectRepository(userId);
+      const { analysisRunId, patchAttemptId, diff } = await createGeneratedPatchAttempt(
+        cookie,
+        repositoryId,
+      );
+      const readableId = await seedVerificationRun(patchAttemptId, {
+        manifest: manifestFor(patchAttemptId, diff),
+      });
+      const brokenId = await seedVerificationRun(patchAttemptId, {
+        manifest: broken(manifestFor(patchAttemptId, diff)),
+      });
+      // A run that never passed proves nothing, readable or not.
+      const failedId = await seedVerificationRun(patchAttemptId, { status: 'FAILED' });
+      const app = buildApp(testAppDeps({ db, githubClient: fakeGitHubClient(everyoneCanWrite) }));
+      const logged = captureErrorLogs(app);
+
+      const response = await app.inject({
+        method: 'GET',
+        url: `/analysis-runs/${analysisRunId}`,
+        headers: { cookie },
+      });
+
+      expect(response.statusCode).toBe(200);
+      const { analysisRun } = response.json() as {
+        analysisRun: {
+          assessments: {
+            patchAttempts: { verificationRuns: { id: string; recordUnreadable: boolean }[] }[];
+          }[];
+        };
+      };
+      const runs = analysisRun.assessments
+        .flatMap((assessment) => assessment.patchAttempts)
+        .flatMap((attempt) => attempt.verificationRuns);
+      expect(Object.fromEntries(runs.map((run) => [run.id, run.recordUnreadable]))).toEqual({
+        [readableId]: false,
+        [brokenId]: true,
+        [failedId]: false,
+      });
+      expect(logged).toEqual([expect.stringContaining(brokenId)]);
+      expect(logged[0]).not.toContain('customer-secret');
+      await cleanupUser(userId);
+    });
   });
 
   it('creates a PENDING pull request attempt for an eligible verification run', async () => {

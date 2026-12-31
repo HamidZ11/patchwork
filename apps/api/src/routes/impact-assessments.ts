@@ -150,6 +150,15 @@ export function registerImpactAssessmentsRoutes(
         deps.db,
         allPatchAttemptIds,
       );
+      for (const { id, unreadableManifestFields } of [
+        ...verificationRunsByPatchAttempt.values(),
+      ].flat()) {
+        if (!unreadableManifestFields) continue;
+        request.log.error(
+          { verificationRunId: id, unreadableFields: unreadableManifestFields },
+          'saved verification record could not be read',
+        );
+      }
       const pullRequestAttemptsByPatchAttempt = await getPullRequestAttemptsForPatchAttempts(
         deps.db,
         allPatchAttemptIds,
@@ -167,7 +176,12 @@ export function registerImpactAssessmentsRoutes(
               findRecipeForPredicateKind(assessment.predicateKind) !== undefined,
             patchAttempts: (patchAttemptsByAssessment.get(assessment.id) ?? []).map((attempt) => ({
               ...attempt,
-              verificationRuns: verificationRunsByPatchAttempt.get(attempt.id) ?? [],
+              verificationRuns: (verificationRunsByPatchAttempt.get(attempt.id) ?? []).map(
+                ({ unreadableManifestFields, ...verificationRun }) => ({
+                  ...verificationRun,
+                  recordUnreadable: unreadableManifestFields !== null,
+                }),
+              ),
               pullRequestAttempts: pullRequestAttemptsByPatchAttempt.get(attempt.id) ?? [],
             })),
           })),

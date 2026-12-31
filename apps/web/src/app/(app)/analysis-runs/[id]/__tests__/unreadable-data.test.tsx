@@ -1,5 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { cleanup, render, screen } from '@testing-library/react';
+import { cleanup, render, screen, waitFor } from '@testing-library/react';
+import userEvent from '@testing-library/user-event';
+import { redirect } from 'next/navigation';
 import { apiFetch } from '@/lib/api';
 import AnalysisRunPage from '../page';
 
@@ -13,6 +15,7 @@ async function renderReport(options: {
   run?: object;
   assessment?: object;
   repositoryListed?: boolean;
+  error?: string;
 }) {
   const analysisRun = {
     id: 'run-1',
@@ -51,7 +54,7 @@ async function renderReport(options: {
   render(
     await AnalysisRunPage({
       params: Promise.resolve({ id: 'run-1' }),
-      searchParams: Promise.resolve({}),
+      searchParams: Promise.resolve(options.error ? { error: options.error } : {}),
     }),
   );
 }
@@ -75,5 +78,84 @@ describe('a report whose saved Stripe details cannot be read', () => {
     await renderReport({});
     expect(screen.queryByText(/cannot be read/i)).toBeNull();
     expect(screen.getByRole('button', { name: /explain/i })).toBeTruthy();
+  });
+});
+
+const verificationRun = {
+  id: 'verification-1',
+  status: 'PASSED',
+  recordUnreadable: false,
+  failureCategory: null,
+  failureReason: null,
+  createdAt: '2026-01-01T00:00:00.000Z',
+  steps: [
+    {
+      sequence: 1,
+      kind: 'test',
+      command: 'npm run test',
+      status: 'PASSED',
+      exitCode: 0,
+      timedOut: false,
+      durationMs: 1,
+      stdoutExcerpt: null,
+      stderrExcerpt: null,
+      truncated: false,
+    },
+  ],
+};
+const patchAttempt = {
+  id: 'patch-1',
+  status: 'GENERATED',
+  refusalReason: null,
+  failureReason: null,
+  changedFiles: ['src/billing.ts'],
+  diff: '',
+  postconditionResult: null,
+  createdAt: '2026-01-01T00:00:00.000Z',
+  verificationRuns: [verificationRun] as object[],
+  pullRequestAttempts: [] as object[],
+};
+const withRun = (run: object) => ({
+  assessment: {
+    patchAttempts: [{ ...patchAttempt, verificationRuns: [{ ...verificationRun, ...run }] }],
+  },
+});
+
+describe('a passed verification whose saved record cannot be read', () => {
+  it('is not shown as passed, cannot be published, and offers "Verify again"', async () => {
+    await renderReport(withRun({ recordUnreadable: true }));
+    expect(screen.getAllByText(/verification record cannot be read/i).length).toBeGreaterThan(0);
+    expect(screen.queryByText(/verification passed|passed runtime verification and/i)).toBeNull();
+    expect(screen.queryByText(/^passed$/i)).toBeNull();
+    expect(screen.queryByRole('button', { name: 'Create pull request' })).toBeNull();
+    expect(screen.getByRole('button', { name: 'Verify again' })).toBeTruthy();
+  });
+
+  it('is told apart from one that can be read', async () => {
+    await renderReport(withRun({}));
+    expect(screen.queryByText(/cannot be read/i)).toBeNull();
+    expect(screen.getByText('Runtime verification passed')).toBeTruthy();
+    expect(screen.getByRole('button', { name: 'Create pull request' })).toBeTruthy();
+  });
+
+  it('tells a read-only viewer who can verify it again', async () => {
+    await renderReport({ run: { viewerCanWrite: false }, ...withRun({ recordUnreadable: true }) });
+    expect(screen.queryByRole('button', { name: 'Verify again' })).toBeNull();
+    expect(screen.getByText(/verification record cannot be read.*write access/i)).toBeTruthy();
+  });
+
+  it('says why when publishing was refused for it after the page was loaded', async () => {
+    await renderReport(withRun({}));
+    vi.mocked(apiFetch).mockResolvedValue(
+      Response.json({ code: 'verification_unreadable' }, { status: 409 }),
+    );
+    await userEvent.setup().click(screen.getByRole('button', { name: 'Create pull request' }));
+    await waitFor(() =>
+      expect(redirect).toHaveBeenCalledWith('/analysis-runs/run-1?error=verification_unreadable'),
+    );
+    cleanup();
+
+    await renderReport({ error: 'verification_unreadable' });
+    expect(screen.getByText(/nothing was published.*verify again/i)).toBeTruthy();
   });
 });

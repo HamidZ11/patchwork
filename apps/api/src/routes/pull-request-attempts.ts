@@ -61,6 +61,20 @@ export function registerPullRequestAttemptsRoutes(
       if (eligibility.kind === 'refused') {
         return reply.status(409).send({ error: 'Conflict', message: eligibility.reason });
       }
+      if (eligibility.kind === 'verification_unreadable') {
+        request.log.error(
+          {
+            verificationRunId: verificationRun.id,
+            unreadableFields: eligibility.unreadableFields,
+          },
+          'saved verification record could not be read',
+        );
+        return reply.status(409).send({
+          error: 'Conflict',
+          code: eligibility.kind,
+          message: 'The saved verification record cannot be read. Verify the fix again.',
+        });
+      }
 
       const existingAttempts = await getPullRequestAttemptsForPatchAttempt(
         deps.db,

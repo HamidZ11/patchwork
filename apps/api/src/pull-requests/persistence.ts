@@ -1,6 +1,12 @@
 import { createHash } from 'node:crypto';
 import { and, desc, eq, inArray, ne } from 'drizzle-orm';
 import { schema, type Database } from '@patchwork/db';
+import {
+  readStoredJson,
+  verificationManifestSchema,
+  type StoredJson,
+  type VerificationManifest,
+} from '@patchwork/db/stored-json';
 import { repositoryAccessibleTo } from '../github/repository-access.js';
 
 const FORBIDDEN_PATH_PATTERNS: RegExp[] = [
@@ -23,14 +29,10 @@ export interface VerificationRunForPublish {
   patchAttemptStatus: string;
   diff: string | null;
   changedFiles: string[];
-  manifestDiffSha256: string | null;
+  manifest: StoredJson<VerificationManifest>;
   repositoryOwner: string;
   repositoryName: string;
   githubInstallationId: number;
-}
-
-interface VerificationManifestShape {
-  patch?: { diffSha256?: string };
 }
 
 /**
@@ -92,9 +94,6 @@ export async function getVerificationRunForPublish(
 
   if (!row) return null;
 
-  // eslint-disable-next-line no-restricted-syntax -- known gap: stored JSON still read without parsing it
-  const manifest = row.manifest as VerificationManifestShape | null;
-
   return {
     id: row.id,
     status: row.status,
@@ -103,7 +102,7 @@ export async function getVerificationRunForPublish(
     patchAttemptStatus: row.patchAttemptStatus,
     diff: row.diff,
     changedFiles: row.changedFiles,
-    manifestDiffSha256: manifest?.patch?.diffSha256 ?? null,
+    manifest: readStoredJson(verificationManifestSchema, row.manifest),
     repositoryOwner: row.repositoryOwner,
     repositoryName: row.repositoryName,
     githubInstallationId: row.githubInstallationId,
@@ -119,9 +118,12 @@ export async function getVerificationRunForPublish(
  * worker's publish run, immediately before any write, matching the same
  * API-authorizes/worker-executes split used by verification.
  */
-export function checkOfflineEligibility(
-  row: VerificationRunForPublish,
-): { kind: 'ok' } | { kind: 'refused'; reason: string } {
+export function checkOfflineEligibility(row: VerificationRunForPublish):
+  | { kind: 'ok' }
+  | { kind: 'refused'; reason: string }
+  /** The record of what was verified cannot be read, so nothing proves this
+   * diff is the one that passed. */
+  | { kind: 'verification_unreadable'; unreadableFields: string[] } {
   if (row.patchAttemptStatus !== 'GENERATED') {
     return {
       kind: 'refused',
@@ -137,8 +139,14 @@ export function checkOfflineEligibility(
   if (!row.diff || row.changedFiles.length === 0) {
     return { kind: 'refused', reason: 'Patch attempt has no diff to publish.' };
   }
+  if (!row.manifest.readable) {
+    return {
+      kind: 'verification_unreadable',
+      unreadableFields: row.manifest.unreadableFields,
+    };
+  }
   const actualDiffSha256 = createHash('sha256').update(row.diff).digest('hex');
-  if (row.manifestDiffSha256 !== actualDiffSha256) {
+  if (row.manifest.value.patch.diffSha256 !== actualDiffSha256) {
     return {
       kind: 'refused',
       reason: 'The verified diff hash does not match the current patch attempt diff.',

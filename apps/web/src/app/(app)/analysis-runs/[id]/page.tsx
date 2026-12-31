@@ -121,6 +121,9 @@ interface VerificationRun {
   nodeVersionSource: string | null;
   packageManager: string | null;
   createdAt: string;
+  /** The run passed, but the record of what it verified cannot be read. It is
+   * then never shown as passed, and never publishable. */
+  recordUnreadable: boolean;
   steps: VerificationStep[];
 }
 
@@ -222,12 +225,18 @@ const STATUS_LABEL: Record<AssessmentDetail['status'], string> = {
 /**
  * Where to go after an action that needs write access: back to the report,
  * naming the reason if the API refused it because GitHub did not confirm that
- * access (it can change between loading the page and pressing the button).
+ * access, or because a saved record could not be read (either can change
+ * between loading the page and pressing the button).
  */
-function reportAfter(response: Response, analysisRunId: string): string {
+async function reportAfter(response: Response, analysisRunId: string): Promise<string> {
   const report = `/analysis-runs/${analysisRunId}`;
   if (response.status === 403) return `${report}?error=write_access_required`;
   if (response.status === 503) return `${report}?error=access_unconfirmed`;
+  if (response.status === 409) {
+    const body: unknown = await response.json().catch(() => null);
+    const code = body && typeof body === 'object' && 'code' in body ? body.code : null;
+    if (code === 'verification_unreadable') return `${report}?error=${code}`;
+  }
   return report;
 }
 
@@ -236,7 +245,7 @@ async function prepareFix(assessmentId: string, analysisRunId: string) {
   const response = await apiFetch(`/impact-assessments/${assessmentId}/patch-attempts`, {
     method: 'POST',
   });
-  redirect(reportAfter(response, analysisRunId));
+  redirect(await reportAfter(response, analysisRunId));
 }
 
 async function verifyInSandbox(patchAttemptId: string, analysisRunId: string) {
@@ -244,7 +253,7 @@ async function verifyInSandbox(patchAttemptId: string, analysisRunId: string) {
   const response = await apiFetch(`/patch-attempts/${patchAttemptId}/verification-runs`, {
     method: 'POST',
   });
-  redirect(reportAfter(response, analysisRunId));
+  redirect(await reportAfter(response, analysisRunId));
 }
 
 /**
@@ -321,7 +330,7 @@ async function createPullRequest(verificationRunId: string, analysisRunId: strin
   const response = await apiFetch(`/verification-runs/${verificationRunId}/pull-requests`, {
     method: 'POST',
   });
-  redirect(reportAfter(response, analysisRunId));
+  redirect(await reportAfter(response, analysisRunId));
 }
 
 function ExternalLinkIcon() {
@@ -725,7 +734,22 @@ const RETRYABLE_VERIFICATION_STATUSES = new Set<VerificationRunStatus>([
   'INFRA_ERROR',
 ]);
 
+/** Whether this run still proves something about the fix. The only test of
+ * "passed" on this page: a passed run whose record cannot be read is not. */
+function provesFix(run: VerificationRun | undefined): boolean {
+  return run?.status === 'PASSED' && !run.recordUnreadable;
+}
+
+function verificationStatusStyle(run: VerificationRun): { dot: string; text: string } {
+  return VERIFICATION_STATUS_STYLE[run.recordUnreadable ? 'INFRA_ERROR' : run.status];
+}
+
+function needsAnotherRun(run: VerificationRun): boolean {
+  return run.recordUnreadable || RETRYABLE_VERIFICATION_STATUSES.has(run.status);
+}
+
 function verificationStatusLabel(run: VerificationRun): string {
+  if (run.recordUnreadable) return 'Verification record cannot be read';
   switch (run.status) {
     case 'PENDING':
       return 'Queued for runtime verification';
@@ -891,8 +915,8 @@ function fixStageTone(attempt: PatchAttempt | undefined): StageTone {
 function verificationStageTone(run: VerificationRun | undefined): StageTone {
   if (!run) return 'neutral';
   if (ACTIVE_VERIFICATION_STATUSES.has(run.status)) return 'pending';
-  if (run.status === 'PASSED') return 'success';
-  if (RETRYABLE_VERIFICATION_STATUSES.has(run.status)) return 'failure';
+  if (provesFix(run)) return 'success';
+  if (needsAnotherRun(run)) return 'failure';
   return 'neutral';
 }
 
@@ -1009,7 +1033,7 @@ function PullRequestSection({
   publishedForAssessment: PullRequestAttempt | undefined;
 }) {
   const passedVerificationRunId =
-    latestVerificationRun?.status === 'PASSED' ? latestVerificationRun.id : null;
+    latestVerificationRun && provesFix(latestVerificationRun) ? latestVerificationRun.id : null;
   const [latest, ...earlier] = pullRequestAttempts;
 
   // A workflow prerequisite, not an error: publishing is gated on a passed
@@ -1317,9 +1341,12 @@ function VerificationSection({
 }) {
   const [latest, ...earlier] = verificationRuns;
   const isActive = latest !== undefined && ACTIVE_VERIFICATION_STATUSES.has(latest.status);
-  const displaySteps = latest && latest.steps.length > 0 ? withNotRunSteps(latest.steps) : [];
-  const buttonVariant =
-    !latest || RETRYABLE_VERIFICATION_STATUSES.has(latest.status) ? 'primary' : 'quiet';
+  // Without a readable record there is nothing to tie these steps to this fix.
+  const displaySteps =
+    latest && latest.steps.length > 0 && !latest.recordUnreadable
+      ? withNotRunSteps(latest.steps)
+      : [];
+  const buttonVariant = !latest || needsAnotherRun(latest) ? 'primary' : 'quiet';
 
   return (
     <div className="flex flex-col gap-2">
@@ -1344,12 +1371,10 @@ function VerificationSection({
             <div className="flex min-w-0 flex-wrap items-center gap-x-3 gap-y-2">
               <span className="inline-flex min-w-0 items-center gap-2">
                 <span
-                  className={`h-1.5 w-1.5 shrink-0 rounded-full ${VERIFICATION_STATUS_STYLE[latest.status].dot}`}
+                  className={`h-1.5 w-1.5 shrink-0 rounded-full ${verificationStatusStyle(latest).dot}`}
                   aria-hidden="true"
                 />
-                <span
-                  className={`text-sm font-semibold ${VERIFICATION_STATUS_STYLE[latest.status].text}`}
-                >
+                <span className={`text-sm font-semibold ${verificationStatusStyle(latest).text}`}>
                   {verificationStatusLabel(latest)}
                 </span>
               </span>
@@ -1371,6 +1396,12 @@ function VerificationSection({
             {latest.sandboxProvider && (
               <span className="text-xs text-fg-tertiary">
                 Ran the repository in an isolated sandbox.
+              </span>
+            )}
+            {latest.recordUnreadable && (
+              <span className="text-xs text-fg-tertiary">
+                Patchwork cannot confirm what this run checked, so it does not count. Verify the fix
+                again before publishing.
               </span>
             )}
             {/* INFRA_ERROR is a Patchwork-side failure, not a verdict about the
@@ -1416,10 +1447,10 @@ function VerificationSection({
             {earlier.map((run) => (
               <div key={run.id} className="flex items-center gap-2 text-xs">
                 <span
-                  className={`h-1.5 w-1.5 shrink-0 rounded-full ${VERIFICATION_STATUS_STYLE[run.status].dot}`}
+                  className={`h-1.5 w-1.5 shrink-0 rounded-full ${verificationStatusStyle(run).dot}`}
                   aria-hidden="true"
                 />
-                <span className={VERIFICATION_STATUS_STYLE[run.status].text}>
+                <span className={verificationStatusStyle(run).text}>
                   {verificationStatusLabel(run)}
                 </span>
                 <span className="text-fg-tertiary">{new Date(run.createdAt).toLocaleString()}</span>
@@ -1919,9 +1950,11 @@ function supportingFacts(
       label:
         verification === undefined
           ? 'Verification not run'
-          : verification.status === 'PASSED'
-            ? 'Verification passed'
-            : `Verification ${verification.status.toLowerCase().replace(/_/g, ' ')}`,
+          : verification.recordUnreadable
+            ? 'Verification cannot be read'
+            : verification.status === 'PASSED'
+              ? 'Verification passed'
+              : `Verification ${verification.status.toLowerCase().replace(/_/g, ' ')}`,
     });
   }
 
@@ -2168,7 +2201,16 @@ function NextAction({
       </>
     );
   } else if (latestAttempt?.status === 'GENERATED') {
-    if (verification?.status === 'PASSED') {
+    if (verification?.recordUnreadable) {
+      text = viewerCanWrite
+        ? 'The saved verification record cannot be read. Verify the fix again before publishing.'
+        : 'The saved verification record cannot be read. Someone with write access can verify the fix again.';
+      actions = (
+        <StageLink stage="06" variant="primary">
+          {viewerCanWrite ? 'Go to verification' : 'See verification'}
+        </StageLink>
+      );
+    } else if (provesFix(verification)) {
       text = viewerCanWrite
         ? 'The fix passed runtime verification and is ready to publish as a pull request.'
         : 'The fix passed runtime verification. Someone with write access can publish it as a pull request.';
