@@ -2,11 +2,13 @@ import { createHash } from 'node:crypto';
 import { afterAll, describe, expect, it } from 'vitest';
 import { createTwoFilesPatch } from 'diff';
 import pino from 'pino';
-import { eq } from 'drizzle-orm';
+import { eq, sql } from 'drizzle-orm';
 import { loadEnv } from '@patchwork/config';
 import { createDbClient, schema, type DbClient } from '@patchwork/db';
 import type { PostconditionCheck, VerificationManifest } from '@patchwork/db/stored-json';
-import { fakeGitHubAppAuth } from '../../__tests__/fixtures.js';
+import { fakeGitHubAppAuth, fakeGitHubClient } from '../../__tests__/fixtures.js';
+import { createFakeSandboxRunner } from '../../verification/__tests__/fake-sandbox-runner.js';
+import { createWorker } from '../../worker.js';
 import { processNextPendingPullRequestAttempt } from '../process.js';
 import {
   claimNextPendingPullRequestAttempt,
@@ -662,5 +664,50 @@ describe('pull request attempt queue (real database)', () => {
         expect(logged[0]).not.toContain('customer-secret');
       },
     );
+  });
+
+  it('leaves a waiting pull request alone while the newest migration has not been run', async () => {
+    const { patchAttemptId, verificationRunId, userId } = await createVerificationRunChain();
+    const [pending] = await db.db
+      .insert(schema.pullRequestAttempts)
+      .values({
+        patchAttemptId,
+        verificationRunId,
+        status: 'PENDING',
+        requestedByUserId: userId,
+      })
+      .returning();
+    // Only the record that it ran is removed, for the length of this test.
+    const { rows } = await db.db.execute<{ hash: string; created_at: string }>(
+      sql`delete from drizzle.__drizzle_migrations
+          where created_at = (select max(created_at) from drizzle.__drizzle_migrations)
+          returning hash, created_at`,
+    );
+    // Its own connection, because stopping a worker closes the one it has.
+    const worker = createWorker({
+      db: createDbClient(env.DATABASE_URL),
+      logger: pino({ level: 'silent' }),
+      githubClient: fakeGitHubClient(),
+      githubAppAuth: fakeGitHubAppAuth(),
+      githubAppSlug: 'test-app',
+      sandboxRunner: createFakeSandboxRunner(),
+    });
+    try {
+      await worker.start();
+      await worker.stop();
+
+      const [after] = await db.db
+        .select()
+        .from(schema.pullRequestAttempts)
+        .where(eq(schema.pullRequestAttempts.id, pending!.id));
+      expect(after).toEqual(pending);
+    } finally {
+      for (const { hash, created_at } of rows) {
+        await db.db.execute(
+          sql`insert into drizzle.__drizzle_migrations (hash, created_at) values (${hash}, ${created_at})`,
+        );
+      }
+      await cleanup(userId);
+    }
   });
 });
