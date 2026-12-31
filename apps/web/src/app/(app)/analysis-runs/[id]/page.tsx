@@ -3,7 +3,7 @@ import Link from 'next/link';
 import { notFound, redirect } from 'next/navigation';
 import { ArrowLeft, ChevronRight, ExternalLink } from 'lucide-react';
 import { apiFetch } from '@/lib/api';
-import { ErrorBanner } from '@/components/error-banner';
+import { ErrorBanner, WarningNotice } from '@/components/error-banner';
 import { FormSubmitButton } from '@/components/form-submit-button';
 import {
   ExplainAssessment,
@@ -193,6 +193,8 @@ interface AnalysisRunDetail {
   repositoryFullName: string;
   commitSha: string;
   evidence: AnalysisRunEvidence | null;
+  /** The saved evidence could not be read, which is why it is null. */
+  evidenceUnreadable: boolean;
   /** Whether GitHub says this viewer can write to the repository. Decides only
    * what is offered: the API and the worker each check again. */
   viewerCanWrite: boolean;
@@ -1945,6 +1947,7 @@ function AssessmentOpening({
   latestAttempt,
   publishedPullRequest,
   evidence,
+  evidenceUnreadable,
   summary,
 }: {
   assessment: AssessmentDetail;
@@ -1955,6 +1958,7 @@ function AssessmentOpening({
   /** Run-level SDK evidence: the resolved Stripe version in the header's
    * relevance line, and a supporting fact beside the AI explanation. */
   evidence: AnalysisRunEvidence | null;
+  evidenceUnreadable: boolean;
   summary: AssessmentSummary;
 }) {
   const style = STATUS_STYLE[assessment.status];
@@ -2066,8 +2070,9 @@ function AssessmentOpening({
           verdict, subordinate enough that the proof and the action are read
           first. Offered only for the two verdicts where the copy earns its
           cost: a proven NOT_AFFECTED is already fully explained above, and
-          the API refuses to generate one regardless. */}
-      {(assessment.status === 'AFFECTED' || assessment.status === 'UNCERTAIN') && (
+          the API refuses to generate one regardless. Nor offered when the
+          evidence it would explain cannot be read. */}
+      {!evidenceUnreadable && assessment.status !== 'NOT_AFFECTED' && (
         <ExplainAssessment
           action={explainAssessment.bind(null, assessment.id)}
           ask={askFollowUp.bind(null, assessment.id)}
@@ -2304,6 +2309,7 @@ function AssessmentReport({
   viewerCanWrite,
   commitSha,
   evidence,
+  evidenceUnreadable,
 }: {
   assessment: AssessmentDetail;
   analysisRunId: string;
@@ -2313,6 +2319,7 @@ function AssessmentReport({
    * Applicability is decided from run-level facts plus this assessment's own
    * coverage, so Stage 02 needs both. */
   evidence: AnalysisRunEvidence | null;
+  evidenceUnreadable: boolean;
 }) {
   const latestAttempt = selectCurrentPatchAttempt(assessment);
   const publishedForAssessment = selectAssessmentPublishedPullRequest(assessment, latestAttempt);
@@ -2332,6 +2339,7 @@ function AssessmentReport({
           latestAttempt={latestAttempt}
           publishedPullRequest={publishedForAssessment}
           evidence={evidence}
+          evidenceUnreadable={evidenceUnreadable}
           summary={summary}
         />
       </div>
@@ -2702,6 +2710,7 @@ export default async function AnalysisRunPage({
         viewerCanWrite={analysisRun.viewerCanWrite}
         commitSha={analysisRun.commitSha}
         evidence={analysisRun.evidence}
+        evidenceUnreadable={analysisRun.evidenceUnreadable}
       />
     ),
   }));
@@ -2733,6 +2742,23 @@ export default async function AnalysisRunPage({
       {error && (
         <div className="mt-6">
           <ErrorBanner code={error} />
+        </div>
+      )}
+
+      {analysisRun.evidenceUnreadable && (
+        <div className="mt-6 flex flex-col items-start gap-3">
+          <WarningNotice>
+            The saved Stripe details for this analysis cannot be read, so results that relied on
+            them are shown as uncertain. Open the repository to analyse it again.
+          </WarningNotice>
+          <Link
+            href={
+              repository ? `/repositories/${encodeURIComponent(repository.id)}` : '/repositories'
+            }
+            className={buttonVariantClassName.secondary}
+          >
+            {repository ? 'Open the repository' : 'Open your repositories'}
+          </Link>
         </div>
       )}
 

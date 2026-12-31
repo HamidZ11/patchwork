@@ -149,6 +149,22 @@ export async function getImpactAssessmentForUser(
   };
 }
 
+/**
+ * What an assessment still proves once its run's evidence cannot be read.
+ * AFFECTED rests on usages found in the code, so it stands. "Not affected"
+ * can come from evidence with a piece missing, so it is no longer proven and
+ * is presented as UNCERTAIN. Only the presentation: the saved row is kept.
+ */
+function withoutEvidence<T extends { status: string; reason: string }>(assessment: T): T {
+  if (assessment.status !== 'NOT_AFFECTED') return assessment;
+  return {
+    ...assessment,
+    status: 'UNCERTAIN',
+    reason:
+      'The saved Stripe details for this analysis cannot be read, so Patchwork cannot confirm that this change does not affect the repository.',
+  };
+}
+
 export interface AssessmentDetail {
   id: string;
   status: string;
@@ -183,7 +199,7 @@ export interface AnalysisRunDetail {
   completedAt: Date | null;
   repositoryFullName: string;
   commitSha: string;
-  evidence: StripeEvidence | null;
+  evidence: StoredJson<StripeEvidence> | null;
   assessments: AssessmentDetail[];
 }
 
@@ -277,13 +293,14 @@ export async function getAnalysisRunDetail(
     findingsByAssessment.set(finding.impactAssessmentId, list);
   }
 
+  const evidence = readSavedEvidence(run.status, run.evidence);
+
   return {
     ...run,
-    // eslint-disable-next-line no-restricted-syntax -- known gap: stored JSON still read without parsing it
-    evidence: (run.evidence as StripeEvidence | null) ?? null,
+    evidence,
     assessments: assessmentRows.map((row) => {
       const parsedCoverage = impactCoverageSchema.safeParse(row.coverage);
-      return {
+      const assessment = {
         id: row.id,
         status: row.status,
         reason: row.reason,
@@ -294,6 +311,10 @@ export async function getAnalysisRunDetail(
         migrationRequirement: row.migrationRequirement,
         predicateKind: row.predicateKind,
       };
+      if (evidence?.readable !== false) return assessment;
+      const shown = withoutEvidence(assessment);
+      // The breakdown explains the verdict it was saved with, not this one.
+      return shown === assessment ? assessment : { ...shown, coverage: null };
     }),
   };
 }

@@ -18,12 +18,15 @@ const ERROR_MESSAGES: Record<string, string> = {
 
 const DEFAULT_MESSAGE = 'Something went wrong. Please try again.';
 
-export function ErrorBanner({ code }: { code?: string }) {
-  if (!code) return null;
-
+export function WarningNotice({ children }: { children: React.ReactNode }) {
   return (
     <div className="border-warning-rule bg-warning-surface text-warning-fg w-full max-w-md rounded-md border px-4 py-3 text-sm">
-      {ERROR_MESSAGES[code] ?? DEFAULT_MESSAGE}
+      {children}
     </div>
   );
+}
+
+export function ErrorBanner({ code }: { code?: string }) {
+  if (!code) return null;
+  return <WarningNotice>{ERROR_MESSAGES[code] ?? DEFAULT_MESSAGE}</WarningNotice>;
 }

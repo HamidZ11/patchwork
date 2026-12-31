@@ -12,6 +12,7 @@ import { STRIPE_BASIL_RETRIEVE_UPCOMING_RULE } from '../analysis/impact/rules/st
 import { STRIPE_CLOVER_SCHEDULE_ITERATIONS_RULE } from '../analysis/impact/rules/stripe-clover-schedule-iterations.js';
 import {
   captureErrorLogs,
+  everyoneCanWrite,
   fakeGitHubAppAuth,
   fakeGitHubClientWithArchive,
   testAppDeps,
@@ -445,6 +446,81 @@ describe('impact assessments (real database)', () => {
       expect(await savedVerdicts(analysisRunId)).toEqual([]);
       expect(logged).toEqual([expect.stringContaining(analysisRunId)]);
       expect(logged[0]).toContain('unreadableFields');
+      expect(logged[0]).not.toContain('customer-secret');
+
+      await cleanupUser(userId);
+    });
+
+    /** An assessed repository whose saved evidence is then broken, and an app
+     * to read it with. */
+    async function assessedThenBroken(evidence: unknown) {
+      const { cookie, userId } = await createAuthenticatedUser();
+      const { repositoryId } = await connectRepository(userId);
+      const { app, analysisRunId } = await triggerAnalysis(
+        cookie,
+        repositoryId,
+        affectedFixtureFiles(),
+      );
+      await app.inject({
+        method: 'POST',
+        url: `/analysis-runs/${analysisRunId}/impact-assessments`,
+        headers: { cookie },
+      });
+      await db.db
+        .update(schema.analysisEvidence)
+        .set({ evidence })
+        .where(eq(schema.analysisEvidence.analysisRunId, analysisRunId));
+      const readingApp = buildApp(
+        testAppDeps({
+          db,
+          githubClient: fakeGitHubClientWithArchive({}, everyoneCanWrite),
+          githubAppAuth: fakeGitHubAppAuth(),
+        }),
+      );
+      const logged = captureErrorLogs(readingApp);
+      return { cookie, userId, repositoryId, analysisRunId, app: readingApp, logged };
+    }
+
+    const broken: [string, unknown][] = [
+      ['cut off', cutOff],
+      ['a newer version', { ...cutOff, schemaVersion: 2 }],
+      ['not an object', 'customer-secret'],
+      ['an empty object', { note: 'customer-secret' }],
+    ];
+
+    it.each(broken)('the report loads and says so: %s', async (_name, evidence) => {
+      const { cookie, userId, analysisRunId, app, logged } = await assessedThenBroken(evidence);
+      const saved = await savedVerdicts(analysisRunId);
+
+      const response = await app.inject({
+        method: 'GET',
+        url: `/analysis-runs/${analysisRunId}`,
+        headers: { cookie },
+      });
+
+      expect(response.statusCode).toBe(200);
+      const { analysisRun } = response.json() as {
+        analysisRun: {
+          evidence: unknown;
+          evidenceUnreadable: boolean;
+          assessments: { status: string; reason: string; coverage: unknown }[];
+        };
+      };
+      expect(analysisRun).toMatchObject({ evidence: null, evidenceUnreadable: true });
+      // A proven AFFECTED stays; "Not affected" can no longer be vouched for.
+      const statuses = analysisRun.assessments.map((assessment) => assessment.status);
+      expect(statuses).toContain('AFFECTED');
+      expect(statuses).toContain('UNCERTAIN');
+      expect(statuses).not.toContain('NOT_AFFECTED');
+      expect(analysisRun.assessments).toContainEqual(
+        expect.objectContaining({
+          status: 'UNCERTAIN',
+          coverage: null,
+          reason: expect.stringContaining('cannot be read'),
+        }),
+      );
+      expect(await savedVerdicts(analysisRunId)).toEqual(saved);
+      expect(logged).toEqual([expect.stringContaining(analysisRunId)]);
       expect(logged[0]).not.toContain('customer-secret');
 
       await cleanupUser(userId);

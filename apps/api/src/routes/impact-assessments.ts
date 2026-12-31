@@ -131,6 +131,14 @@ export function registerImpactAssessmentsRoutes(
         return reply.status(404).send({ error: 'Not Found', message: 'Analysis run not found.' });
       }
 
+      const { evidence } = run;
+      if (evidence?.readable === false) {
+        request.log.error(
+          { analysisRunId: run.id, unreadableFields: evidence.unreadableFields },
+          'saved stripe evidence could not be read',
+        );
+      }
+
       const patchAttemptsByAssessment = await getPatchAttemptsForAssessments(
         deps.db,
         run.assessments.map((assessment) => assessment.id),
@@ -150,6 +158,8 @@ export function registerImpactAssessmentsRoutes(
       return reply.send({
         analysisRun: {
           ...run,
+          evidence: evidence?.readable ? evidence.value : null,
+          evidenceUnreadable: evidence?.readable === false,
           viewerCanWrite: request.canWriteRepository,
           assessments: run.assessments.map((assessment) => ({
             ...assessment,
