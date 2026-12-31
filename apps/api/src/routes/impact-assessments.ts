@@ -8,7 +8,10 @@ import {
   upsertImpactAssessment,
   upsertProviderChangeAndRuleVersion,
 } from '../analysis/impact-persistence.js';
-import { getPullRequestAttemptsForPatchAttempts } from '../pull-requests/persistence.js';
+import {
+  getPullRequestAttemptsForPatchAttempts,
+  savedPublishRefusal,
+} from '../pull-requests/persistence.js';
 import type { RequireRepositoryAccess } from '../plugins/repository-access.js';
 import { requireAuth } from '../plugins/session.js';
 import { getPatchAttemptsForAssessments } from '../remediation/persistence.js';
@@ -156,12 +159,10 @@ export function registerImpactAssessmentsRoutes(
         deps.db,
         allPatchAttemptIds,
       );
-      for (const { id, unreadableManifestFields } of [
-        ...verificationRunsByPatchAttempt.values(),
-      ].flat()) {
-        if (!unreadableManifestFields) continue;
+      for (const { id, manifest } of [...verificationRunsByPatchAttempt.values()].flat()) {
+        if (manifest?.readable !== false) continue;
         request.log.error(
-          { verificationRunId: id, unreadableFields: unreadableManifestFields },
+          { verificationRunId: id, unreadableFields: manifest.unreadableFields },
           'saved verification record could not be read',
         );
       }
@@ -180,18 +181,23 @@ export function registerImpactAssessmentsRoutes(
             ...assessment,
             remediationSupported:
               findRecipeForPredicateKind(assessment.predicateKind) !== undefined,
-            patchAttempts: (patchAttemptsByAssessment.get(assessment.id) ?? []).map(
-              ({ unreadableCheckFields: _logged, ...attempt }) => ({
+            patchAttempts: (patchAttemptsByAssessment.get(assessment.id) ?? []).map((saved) => {
+              const { unreadableCheckFields: _logged, ...attempt } = saved;
+              return {
                 ...attempt,
                 verificationRuns: (verificationRunsByPatchAttempt.get(attempt.id) ?? []).map(
-                  ({ unreadableManifestFields, ...verificationRun }) => ({
-                    ...verificationRun,
-                    recordUnreadable: unreadableManifestFields !== null,
-                  }),
+                  (run) => {
+                    const { manifest, ...verificationRun } = run;
+                    return {
+                      ...verificationRun,
+                      recordUnreadable: manifest?.readable === false,
+                      publishRefusal: savedPublishRefusal(saved, run),
+                    };
+                  },
                 ),
                 pullRequestAttempts: pullRequestAttemptsByPatchAttempt.get(attempt.id) ?? [],
-              }),
-            ),
+              };
+            }),
           })),
         },
       });

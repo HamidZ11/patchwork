@@ -124,6 +124,9 @@ interface VerificationRun {
   /** The run passed, but the record of what it verified cannot be read. It is
    * then never shown as passed, and never publishable. */
   recordUnreadable: boolean;
+  /** The code publishing this fix would be refused with, known from the saved
+   * fix alone. It stands on every visit, unlike the error in the URL. */
+  publishRefusal: string | null;
   steps: VerificationStep[];
 }
 
@@ -888,6 +891,41 @@ function publishStopped(attempt: PatchAttempt): boolean {
     new Date(publish.createdAt) >= new Date(verification.createdAt)
   );
 }
+
+/** What to do about a verified fix that publishing would refuse as it is. */
+function blockedPublish(
+  code: string,
+  viewerCanWrite: boolean,
+): { text: string; stage: string; link: string } {
+  switch (code) {
+    case 'fix_changed_since_verified':
+      return {
+        text: viewerCanWrite
+          ? 'This fix is not the one that was verified. Verify it again before publishing.'
+          : 'This fix is not the one that was verified. Someone with write access can verify it again.',
+        stage: '06',
+        link: viewerCanWrite ? 'Go to verification' : 'See verification',
+      };
+    case 'forbidden_file':
+      return {
+        text: 'This fix changes a package or workflow file, which Patchwork never publishes automatically. Make the change by hand, using the diff.',
+        stage: '05',
+        link: 'See the diff',
+      };
+    default:
+      return {
+        text: viewerCanWrite
+          ? 'Patchwork cannot publish this fix as it is. Prepare it again.'
+          : 'Patchwork cannot publish this fix as it is. Someone with write access can prepare it again.',
+        stage: '05',
+        link: viewerCanWrite ? 'Go to the fix' : 'See the fix',
+      };
+  }
+}
+
+/** The page reads the code of the refusal from the URL and shows it on top. */
+const REFUSED_JUST_NOW =
+  'The last attempt to publish this fix did not go through. The reason is at the top of this report.';
 
 type StageTone = 'neutral' | 'pending' | 'success' | 'failure';
 
@@ -2090,6 +2128,7 @@ function AssessmentOpening({
   publishedPullRequest,
   evidence,
   evidenceUnreadable,
+  publishError,
   summary,
 }: {
   assessment: AssessmentDetail;
@@ -2101,6 +2140,7 @@ function AssessmentOpening({
    * relevance line, and a supporting fact beside the AI explanation. */
   evidence: AnalysisRunEvidence | null;
   evidenceUnreadable: boolean;
+  publishError: string | undefined;
   summary: AssessmentSummary;
 }) {
   const style = STATUS_STYLE[assessment.status];
@@ -2205,6 +2245,7 @@ function AssessmentOpening({
         viewerCanWrite={viewerCanWrite}
         latestAttempt={latestAttempt}
         publishedPullRequest={publishedPullRequest}
+        publishError={publishError}
       />
 
       {/* The AI action sits under the deterministic next action and before
@@ -2268,12 +2309,15 @@ function NextAction({
   viewerCanWrite,
   latestAttempt,
   publishedPullRequest,
+  publishError,
 }: {
   assessment: AssessmentDetail;
   analysisRunId: string;
   viewerCanWrite: boolean;
   latestAttempt: PatchAttempt | undefined;
   publishedPullRequest: PullRequestAttempt | undefined;
+  /** Set when publishing this change was refused just now. */
+  publishError: string | undefined;
 }) {
   if (assessment.status === 'NOT_AFFECTED') return null;
 
@@ -2289,10 +2333,14 @@ function NextAction({
       'Patchwork cannot decide this change from the evidence it has. Check the unresolved evidence by hand.';
     actions = <StageLink stage="02">Review the evidence</StageLink>;
   } else if (openedPullRequest) {
+    // Refused because of this pull request, it may be closed, merged or out of
+    // reach. An earlier fix's one is still the thing to review.
     text =
-      openedPullRequest.githubPrNumber === null
-        ? 'A pull request with the fix is open for review. Patchwork does not merge it.'
-        : `Pull request #${openedPullRequest.githubPrNumber} with the fix is open for review. Patchwork does not merge it.`;
+      publishError && publishError !== 'already_published'
+        ? REFUSED_JUST_NOW
+        : openedPullRequest.githubPrNumber === null
+          ? 'A pull request with the fix is open for review. Patchwork does not merge it.'
+          : `Pull request #${openedPullRequest.githubPrNumber} with the fix is open for review. Patchwork does not merge it.`;
     actions = (
       <>
         {openedPullRequest.githubPrUrl && (
@@ -2328,6 +2376,17 @@ function NextAction({
           {viewerCanWrite ? 'Go to verification' : 'See verification'}
         </StageLink>
       );
+    } else if (provesFix(verification) && verification?.publishRefusal) {
+      const blocked = blockedPublish(verification.publishRefusal, viewerCanWrite);
+      text = blocked.text;
+      actions = (
+        <StageLink stage={blocked.stage} variant="primary">
+          {blocked.link}
+        </StageLink>
+      );
+    } else if (provesFix(verification) && publishError) {
+      text = REFUSED_JUST_NOW;
+      actions = <StageLink stage="07">Go to pull request</StageLink>;
     } else if (provesFix(verification) && publishStopped(latestAttempt)) {
       text = 'The last attempt to publish this fix did not go through.';
       actions = (
@@ -2478,6 +2537,7 @@ function AssessmentReport({
   evidence,
   evidenceUnreadable,
   openRepositoryLink,
+  publishError,
 }: {
   assessment: AssessmentDetail;
   analysisRunId: string;
@@ -2489,6 +2549,7 @@ function AssessmentReport({
    * coverage, so Stage 02 needs both. */
   evidence: AnalysisRunEvidence | null;
   evidenceUnreadable: boolean;
+  publishError: string | undefined;
 }) {
   const latestAttempt = selectCurrentPatchAttempt(assessment);
   const publishedForAssessment = selectAssessmentPublishedPullRequest(assessment, latestAttempt);
@@ -2509,6 +2570,7 @@ function AssessmentReport({
           publishedPullRequest={publishedForAssessment}
           evidence={evidence}
           evidenceUnreadable={evidenceUnreadable}
+          publishError={publishError}
           summary={summary}
         />
       </div>
@@ -2895,6 +2957,7 @@ export default async function AnalysisRunPage({
         evidence={analysisRun.evidence}
         evidenceUnreadable={analysisRun.evidenceUnreadable}
         openRepositoryLink={openRepositoryLink}
+        publishError={assessment.id === change ? error : undefined}
       />
     ),
   }));

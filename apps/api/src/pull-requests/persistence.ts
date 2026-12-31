@@ -10,6 +10,8 @@ import {
   type VerificationManifest,
 } from '@patchwork/db/stored-json';
 import { repositoryAccessibleTo } from '../github/repository-access.js';
+import type { SavedPatchAttempt } from '../remediation/persistence.js';
+import type { VerificationRunSummary } from '../verification/persistence.js';
 
 const FORBIDDEN_PATH_PATTERNS: RegExp[] = [
   /(^|\/)package\.json$/,
@@ -123,7 +125,12 @@ export async function getVerificationRunForPublish(
  * worker's publish run, immediately before any write, matching the same
  * API-authorizes/worker-executes split used by verification.
  */
-export function checkOfflineEligibility(row: VerificationRunForPublish):
+export function checkOfflineEligibility(
+  row: Pick<
+    VerificationRunForPublish,
+    'status' | 'patchAttemptStatus' | 'diff' | 'changedFiles' | 'manifest' | 'postconditionChecks'
+  >,
+):
   | { kind: 'ok' }
   /** `code` tells the report which refusal this is, so it can explain it. */
   | { kind: 'refused'; code: string; reason: string }
@@ -184,6 +191,30 @@ export function checkOfflineEligibility(row: VerificationRunForPublish):
     }
   }
   return { kind: 'ok' };
+}
+
+/**
+ * The code publishing would be refused with, for the report to show before
+ * anyone asks. The same rules as above, so the two cannot disagree. Null when
+ * they pass, or when the run did not: the report already says that itself.
+ */
+export function savedPublishRefusal(
+  attempt: SavedPatchAttempt,
+  run: VerificationRunSummary,
+): string | null {
+  if (attempt.status !== 'GENERATED' || run.manifest === null) return null;
+  const eligibility = checkOfflineEligibility({
+    status: run.status,
+    patchAttemptStatus: attempt.status,
+    diff: attempt.diff,
+    changedFiles: attempt.changedFiles,
+    manifest: run.manifest,
+    postconditionChecks: attempt.postconditionResult
+      ? { readable: true, value: attempt.postconditionResult }
+      : { readable: false, unreadableFields: attempt.unreadableCheckFields ?? [] },
+  });
+  if (eligibility.kind === 'ok') return null;
+  return eligibility.kind === 'refused' ? eligibility.code : eligibility.kind;
 }
 
 export interface PersistedPullRequestAttempt {

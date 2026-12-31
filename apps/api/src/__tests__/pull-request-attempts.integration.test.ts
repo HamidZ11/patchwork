@@ -540,6 +540,46 @@ describe('pull request attempts (real database)', () => {
     });
   });
 
+  it.each<[string | null, Partial<typeof schema.patchAttempts.$inferInsert>, string?]>([
+    [null, {}],
+    ['fix_changed_since_verified', {}, 'a different diff'],
+    ['forbidden_file', { changedFiles: ['package.json'] }],
+    ['fix_has_no_changes', { diff: null }],
+    ['fix_checks_unreadable', { postconditionResult: null }],
+  ])('the report already says the fix would be refused: %s', async (code, patch, verifiedDiff) => {
+    const { cookie, userId } = await createAuthenticatedUser();
+    const { repositoryId } = await connectRepository(userId);
+    const { analysisRunId, patchAttemptId, diff } = await createGeneratedPatchAttempt(
+      cookie,
+      repositoryId,
+    );
+    await seedVerificationRun(patchAttemptId, {
+      manifest: manifestFor(patchAttemptId, verifiedDiff ?? diff),
+    });
+    await db.db
+      .update(schema.patchAttempts)
+      .set({ status: 'GENERATED', ...patch })
+      .where(eq(schema.patchAttempts.id, patchAttemptId));
+    const app = buildApp(testAppDeps({ db, githubClient: fakeGitHubClient(everyoneCanWrite) }));
+
+    const response = await app.inject({
+      method: 'GET',
+      url: `/analysis-runs/${analysisRunId}`,
+      headers: { cookie },
+    });
+
+    const { analysisRun } = response.json() as {
+      analysisRun: { assessments: { patchAttempts: { verificationRuns: object[] }[] }[] };
+    };
+    const [run] = analysisRun.assessments
+      .flatMap((assessment) => assessment.patchAttempts)
+      .flatMap((attempt) => attempt.verificationRuns);
+    expect(run).toMatchObject({ publishRefusal: code });
+    // The record itself stays on the server.
+    expect(run).not.toHaveProperty('manifest');
+    await cleanupUser(userId);
+  });
+
   it('creates a PENDING pull request attempt for an eligible verification run', async () => {
     const { cookie, userId } = await createAuthenticatedUser();
     const { repositoryId } = await connectRepository(userId);

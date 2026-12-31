@@ -14,6 +14,7 @@ const verificationRun = {
   id: 'verification-1',
   status: 'PASSED',
   recordUnreadable: false,
+  publishRefusal: null,
   failureCategory: null,
   failureReason: null,
   steps: [],
@@ -170,6 +171,53 @@ describe('publishing refused straight away', () => {
 
   it('shows no error when publishing was queued', async () => {
     expect(await destinationAfter(Response.json({}, { status: 201 }))).toBe('/analysis-runs/run-1');
+  });
+});
+
+describe('what to do next after publishing is refused', () => {
+  const nextAction = () => within(screen.getByRole('region', { name: 'What to do next' }));
+  const callsItReady = /ready to publish|can publish it/i;
+
+  it.each([true, false])('is never "ready to publish" (can write: %s)', async (viewerCanWrite) => {
+    for (const error of ['publish_refused', 'write_access_required', 'access_unconfirmed']) {
+      await renderReport({ error, viewerCanWrite });
+      expect(nextAction().queryByText(callsItReady)).toBeNull();
+      expect(nextAction().getByText(/did not go through.*top of this report/i)).toBeTruthy();
+      cleanup();
+    }
+  });
+
+  // These refusals come from the saved fix itself, so they still stand when
+  // the reader leaves the report and comes back without the error in the URL.
+  it.each([
+    ['fix_changed_since_verified', true, /not the one that was verified.*Verify it again/i, '06'],
+    ['fix_changed_since_verified', false, /not the one that was verified.*Someone with/i, '06'],
+    ['forbidden_file', true, /package or workflow file.*by hand/i, '05'],
+    ['fix_has_no_changes', true, /cannot publish this fix.*Prepare it again/i, '05'],
+    ['brand_new', false, /cannot publish this fix.*Someone with/i, '05'],
+  ])('still says why on a later visit: %s, %s', async (code, viewerCanWrite, text, stage) => {
+    for (const error of [undefined, code]) {
+      await renderReport({ verification: { publishRefusal: code }, viewerCanWrite, error });
+      expect(nextAction().queryByText(callsItReady)).toBeNull();
+      expect(nextAction().getByText(text)).toBeTruthy();
+      expect(nextAction().getByRole('link').getAttribute('href')).toBe(`#stage-${stage}`);
+      cleanup();
+    }
+  });
+
+  it.each(['pull_request_closed', 'pull_request_merged', 'pull_request_unconfirmed'])(
+    'does not call the earlier pull request open: %s',
+    async (error) => {
+      const opened = { status: 'OPENED', failureCategory: null, githubPrNumber: 9 };
+      await renderReport({ publish: opened, error });
+      expect(nextAction().queryByText(/is open for review/i)).toBeNull();
+      expect(nextAction().getByText(/did not go through.*top of this report/i)).toBeTruthy();
+    },
+  );
+
+  it('leaves the other changes in the report alone', async () => {
+    await renderReport({ error: 'publish_refused', change: 'assessment-0' });
+    expect(screen.queryByText(/did not go through/i)).toBeNull();
   });
 });
 
