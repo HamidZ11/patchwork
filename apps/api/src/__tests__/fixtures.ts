@@ -1,8 +1,9 @@
 import { writeFile } from 'node:fs/promises';
+import type { FastifyInstance } from 'fastify';
 import type { Database, DbClient } from '@patchwork/db';
 import type { AppDeps } from '../app.js';
 import type { ExplanationModel } from '../explanations/types.js';
-import type { GitHubAppAuth, GitHubClient } from '@patchwork/github';
+import type { AppToken, GitHubAppAuth, GitHubClient, InstallationToken } from '@patchwork/github';
 import { buildFixtureArchive } from './build-fixture-archive.js';
 
 /**
@@ -42,8 +43,14 @@ export function fakeGitHubClient(overrides: Partial<GitHubClient> = {}): GitHubC
     getInstallation: async () => {
       throw new Error('getInstallation not stubbed for this test');
     },
-    listInstallationRepositories: async () => {
-      throw new Error('listInstallationRepositories not stubbed for this test');
+    listUserInstallationRepositories: async () => {
+      throw new Error('listUserInstallationRepositories not stubbed for this test');
+    },
+    getUserRepositoryPermission: async () => {
+      throw new Error('getUserRepositoryPermission not stubbed for this test');
+    },
+    listUserInstallationIds: async () => {
+      throw new Error('listUserInstallationIds not stubbed for this test');
     },
     getBranchCommitSha: async () => {
       throw new Error('getBranchCommitSha not stubbed for this test');
@@ -86,6 +93,18 @@ export function fakeGitHubClient(overrides: Partial<GitHubClient> = {}): GitHubC
 }
 
 /**
+ * GitHub answering that whoever is asked about can write, for tests whose
+ * subject is what happens after the access check. Works for the
+ * `test-user-<github id>` logins the integration tests create.
+ */
+export const everyoneCanWrite: Pick<GitHubClient, 'getUserRepositoryPermission'> = {
+  getUserRepositoryPermission: async (_owner, _name, login) => ({
+    permission: 'write',
+    userId: Number(login.replace(/^test-user-/, '')),
+  }),
+};
+
+/**
  * A fakeGitHubClient whose downloadRepositoryArchive writes a real
  * .tar.gz built from `files` (see buildFixtureArchive) to whatever
  * destination path is requested -- exercises the real extraction/parsing
@@ -107,8 +126,8 @@ export function fakeGitHubClientWithArchive(
 
 export function fakeGitHubAppAuth(overrides: Partial<GitHubAppAuth> = {}): GitHubAppAuth {
   return {
-    getAppToken: async () => 'fake-app-token',
-    getInstallationToken: async () => 'fake-installation-token',
+    getAppToken: async () => 'fake-app-token' as AppToken,
+    getInstallationToken: async () => 'fake-installation-token' as InstallationToken,
     ...overrides,
   };
 }
@@ -166,4 +185,16 @@ export function testAppDeps(overrides: Partial<AppDeps> = {}): AppDeps {
     explanationModel: fakeExplanationModel(),
     ...overrides,
   };
+}
+
+/**
+ * Everything the app's requests log as an error, as text, so a test can check
+ * both that a problem was logged and that the log leaves stored contents out.
+ */
+export function captureErrorLogs(app: FastifyInstance): string[] {
+  const logged: string[] = [];
+  app.addHook('onRequest', async (request) => {
+    request.log.error = (...entry: unknown[]) => void logged.push(JSON.stringify(entry));
+  });
+  return logged;
 }

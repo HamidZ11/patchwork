@@ -5,12 +5,14 @@ import type { GitHubAppAuth, GitHubClient } from '@patchwork/github';
 import { generatePatchAttempt } from '../remediation/generate.js';
 import { createPatchAttempt } from '../remediation/persistence.js';
 import { findRecipeForPredicateKind } from '../remediation/registry.js';
+import type { RequireRepositoryAccess } from '../plugins/repository-access.js';
 import { requireAuth } from '../plugins/session.js';
 
 export interface PatchAttemptsRoutesDeps {
   db: Database;
   githubClient: GitHubClient;
   githubAppAuth: GitHubAppAuth;
+  requireRepositoryAccess: RequireRepositoryAccess;
 }
 
 /**
@@ -28,7 +30,7 @@ export function registerPatchAttemptsRoutes(
 ): void {
   app.post<{ Params: { id: string } }>(
     '/impact-assessments/:id/patch-attempts',
-    { preHandler: requireAuth },
+    { preHandler: [requireAuth, deps.requireRepositoryAccess('impactAssessment', 'write')] },
     async (request, reply) => {
       const assessment = await getImpactAssessmentForUser(
         deps.db,

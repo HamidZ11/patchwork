@@ -4,6 +4,7 @@ import {
   integer,
   jsonb,
   pgTable,
+  primaryKey,
   serial,
   text,
   timestamp,
@@ -64,10 +65,9 @@ export const sessions = pgTable('sessions', {
 /**
  * An installation of the Patchwork GitHub App on a user or organization
  * account. github_installation_id is the identity anchor. connected_by_user_id
- * records who connected it — not full ownership: if a second Patchwork user
- * completes a callback for an installation that already exists, ownership is
- * NOT reassigned ("first connector wins"). There is no multi-user/team access
- * model yet; this is an intentional limitation, not an oversight.
+ * records who connected it first, as history only: it grants nothing. Who may
+ * see or act on a repository is decided per person by repositoryAccess below,
+ * so connecting first never locks anyone else out.
  *
  * is_active is deliberately omitted: nothing in this slice sets or reads it,
  * since uninstall detection (webhook or refresh) doesn't exist yet.
@@ -118,6 +118,36 @@ export const repositories = pgTable(
     updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
   },
   (table) => [uniqueIndex('repositories_github_repository_id_idx').on(table.githubRepositoryId)],
+);
+
+/**
+ * "GitHub has listed this repository as accessible to this user." One row
+ * per person per repository, written only from GitHub's answer for that
+ * person's own token (see apps/api/src/github/persistence.ts). Every
+ * user-scoped query goes through it.
+ *
+ * A row is necessary but not sufficient: access can be revoked on GitHub at
+ * any time, so apps/api re-checks with GitHub before serving a repository.
+ * confirmed_at is when GitHub last said yes, and lets a very recent yes be
+ * reused; null means "never confirmed", which always forces a check.
+ * can_write is whether that last yes included write access. It decides only
+ * what the web app offers: every action that needs write access asks GitHub
+ * again, whatever is stored here.
+ */
+export const repositoryAccess = pgTable(
+  'repository_access',
+  {
+    userId: uuid('user_id')
+      .notNull()
+      .references(() => users.id, { onDelete: 'cascade' }),
+    repositoryId: uuid('repository_id')
+      .notNull()
+      .references(() => repositories.id, { onDelete: 'cascade' }),
+    confirmedAt: timestamp('confirmed_at', { withTimezone: true }),
+    canWrite: boolean('can_write').notNull().default(false),
+    createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => [primaryKey({ columns: [table.userId, table.repositoryId] })],
 );
 
 /**
@@ -513,6 +543,11 @@ export const verificationSteps = pgTable('verification_steps', {
  * problems requiring different user action, never collapsed into one
  * generic "GitHub write failed."
  *
+ * requested_by_user_id is who asked for it. The worker asks GitHub whether
+ * that person still has write access immediately before each write, and
+ * publishes nothing without a yes. Nullable only because rows from before the
+ * column existed have no record of it; those are refused.
+ *
  * claimed_by/claimed_at/lease_expires_at: identical lease pattern to
  * verification_runs, so a worker crash mid-write can never leave a row
  * permanently RUNNING.
@@ -527,8 +562,11 @@ export const pullRequestAttempts = pgTable('pull_request_attempts', {
   verificationRunId: uuid('verification_run_id')
     .notNull()
     .references(() => verificationRuns.id, { onDelete: 'restrict' }),
+  requestedByUserId: uuid('requested_by_user_id').references(() => users.id, {
+    onDelete: 'set null',
+  }),
   status: text('status').notNull(), // PENDING | RUNNING | OPENED | REFUSED | FAILED
-  failureCategory: text('failure_category'), // STALE_BASE | POLICY_REFUSAL | GITHUB_PERMISSION_FAILURE | GITHUB_RULESET_FAILURE | BRANCH_COLLISION | PATCH_APPLICATION_FAILURE | GITHUB_API_FAILURE | RATE_LIMITED
+  failureCategory: text('failure_category'), // STALE_BASE | POLICY_REFUSAL | GITHUB_PERMISSION_FAILURE | GITHUB_RULESET_FAILURE | BRANCH_COLLISION | PATCH_APPLICATION_FAILURE | GITHUB_API_FAILURE | RATE_LIMITED | REQUESTER_NOT_PERMITTED | REQUESTER_ACCESS_UNCONFIRMED
   failureReason: text('failure_reason'),
   baseCommitSha: text('base_commit_sha'),
   branchName: text('branch_name'),

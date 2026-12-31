@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import type { ExplanationContext } from './types.js';
+import { UNREADABLE, type ExplanationContext } from './types.js';
 
 /** Caps that keep the prompt small and its cost bounded regardless of how
  * large a repository's evidence is. The real totals are still sent as counts,
@@ -12,6 +12,7 @@ export interface ExplanationContextSource {
   providerChangeTitle: string;
   providerChangeSourceUrl: string;
   migrationRequirement: string;
+  /** Null when the saved coverage cannot be read. */
   coverage: {
     workspaces: {
       workspacePath: string;
@@ -19,11 +20,9 @@ export interface ExplanationContextSource {
       applicabilityReason: string;
     }[];
   } | null;
-  installedSdks: {
-    workspacePath: string;
-    declaredRange: string;
-    resolvedVersion: string | null;
-  }[];
+  /** Null when the saved evidence cannot be read. */
+  installedSdks:
+    { workspacePath: string; declaredRange: string; resolvedVersion: string | null }[] | null;
   findings: { sourceFile: string; line: number; matchedSymbol: string }[];
   remediationSupported: boolean;
   latestPatchAttemptStatus: string | null;
@@ -46,18 +45,18 @@ export function buildExplanationContext(source: ExplanationContextSource): Expla
       title: source.providerChangeTitle,
       sourceUrl: source.providerChangeSourceUrl,
     },
-    applicability: (source.coverage?.workspaces ?? [])
-      .slice(0, MAX_WORKSPACES)
-      .map((workspace) => ({
+    applicability:
+      source.coverage?.workspaces.slice(0, MAX_WORKSPACES).map((workspace) => ({
         workspacePath: workspace.workspacePath,
         applicability: workspace.applicability,
         reason: workspace.applicabilityReason,
-      })),
-    installedStripeSdk: source.installedSdks.slice(0, MAX_WORKSPACES).map((sdk) => ({
-      workspacePath: sdk.workspacePath,
-      declaredRange: sdk.declaredRange,
-      resolvedVersion: sdk.resolvedVersion,
-    })),
+      })) ?? UNREADABLE,
+    installedStripeSdk:
+      source.installedSdks?.slice(0, MAX_WORKSPACES).map((sdk) => ({
+        workspacePath: sdk.workspacePath,
+        declaredRange: sdk.declaredRange,
+        resolvedVersion: sdk.resolvedVersion,
+      })) ?? UNREADABLE,
     findings: source.findings.slice(0, MAX_FINDINGS).map((finding) => ({
       sourceFile: finding.sourceFile,
       line: finding.line,

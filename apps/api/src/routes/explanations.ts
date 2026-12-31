@@ -1,4 +1,4 @@
-import type { FastifyInstance, FastifyReply } from 'fastify';
+import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import type { Database } from '@patchwork/db';
 import { buildExplanationContext, hashExplanationContext } from '../explanations/context.js';
 import { ExplanationModelError } from '../explanations/openai.js';
@@ -14,12 +14,14 @@ import {
   type ExplanationContext,
   type ExplanationModel,
 } from '../explanations/types.js';
+import type { RequireRepositoryAccess } from '../plugins/repository-access.js';
 import { requireAuth } from '../plugins/session.js';
 import { findRecipeForPredicateKind } from '../remediation/registry.js';
 
 export interface ExplanationsRoutesDeps {
   db: Database;
   explanationModel: ExplanationModel;
+  requireRepositoryAccess: RequireRepositoryAccess;
 }
 
 /**
@@ -46,11 +48,10 @@ export interface ExplanationsRoutesDeps {
  */
 async function explainableContext(
   deps: ExplanationsRoutesDeps,
-  userId: string,
-  assessmentId: string,
+  request: FastifyRequest<{ Params: { id: string } }>,
   reply: FastifyReply,
 ): Promise<ExplanationContext | null> {
-  const source = await getAssessmentForExplanation(deps.db, userId, assessmentId);
+  const source = await getAssessmentForExplanation(deps.db, request.user!.id, request.params.id);
   // Same 404 shape as every other assessment-scoped route: a foreign id
   // and an unknown id are indistinguishable to the caller.
   if (!source) {
@@ -67,6 +68,13 @@ async function explainableContext(
       message: `Explanations are only generated for AFFECTED or UNCERTAIN assessments, not ${source.status}.`,
     });
     return null;
+  }
+
+  for (const { record, unreadableFields } of source.unreadable) {
+    request.log.error(
+      { impactAssessmentId: request.params.id, unreadableFields },
+      `saved ${record} could not be read`,
+    );
   }
 
   return buildExplanationContext({
@@ -99,9 +107,9 @@ export function registerExplanationsRoutes(
 ): void {
   app.post<{ Params: { id: string } }>(
     '/impact-assessments/:id/explanation',
-    { preHandler: requireAuth },
+    { preHandler: [requireAuth, deps.requireRepositoryAccess('impactAssessment', 'read')] },
     async (request, reply) => {
-      const context = await explainableContext(deps, request.user!.id, request.params.id, reply);
+      const context = await explainableContext(deps, request, reply);
       if (!context) return reply;
 
       const contextHash = hashExplanationContext(context);
@@ -146,7 +154,7 @@ export function registerExplanationsRoutes(
    */
   app.post<{ Params: { id: string } }>(
     '/impact-assessments/:id/explanation/follow-ups',
-    { preHandler: requireAuth },
+    { preHandler: [requireAuth, deps.requireRepositoryAccess('impactAssessment', 'read')] },
     async (request, reply) => {
       const parsed = followUpRequestSchema.safeParse(request.body ?? {});
       if (!parsed.success) {
@@ -156,7 +164,7 @@ export function registerExplanationsRoutes(
         });
       }
 
-      const context = await explainableContext(deps, request.user!.id, request.params.id, reply);
+      const context = await explainableContext(deps, request, reply);
       if (!context) return reply;
 
       const explanation = await findCachedExplanation(deps.db, {

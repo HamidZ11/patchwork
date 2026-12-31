@@ -46,6 +46,7 @@ function repo(analysis: Partial<LatestAnalysis> | null): Repository {
             startedAt: '2026-10-02T10:00:00.000Z',
             completedAt: '2026-10-02T10:01:00.000Z',
             stripe: { resolvedVersion: '18.5.0', declaredRange: '^18.0.0', workspacePath: '.' },
+            evidenceUnreadable: false,
             latestImpactAssessments: [],
             ...analysis,
           },

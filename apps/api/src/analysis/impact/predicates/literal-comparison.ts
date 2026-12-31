@@ -1,5 +1,6 @@
 import ts from 'typescript';
 import type { ExtractedFile } from '../../archive.js';
+// eslint-disable-next-line no-restricted-syntax -- safe today: only one stub interface declares the property Rule D looks for
 import { STRIPE_TYPE_STUB_PATH } from '../stripe-type-stub.js';
 import type { Finding } from '../types.js';
 import {

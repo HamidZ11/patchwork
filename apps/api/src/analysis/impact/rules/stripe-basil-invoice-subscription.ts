@@ -15,6 +15,9 @@ import type { RuleDefinition } from '../types.js';
  *   `Invoice.subscription` exists in `types/Invoices.d.ts` at tag
  *   v17.7.0 (pre-Basil); absent at v18.0.0, replaced by
  *   `Invoice.parent.subscription_details.subscription`.
+ *
+ * v2: matches the property on the Invoice itself only. v1 also matched the
+ * replacement field, so it reported migrated code as affected.
  */
 export const STRIPE_BASIL_INVOICE_SUBSCRIPTION_RULE: RuleDefinition = {
   providerChange: {
@@ -24,7 +27,7 @@ export const STRIPE_BASIL_INVOICE_SUBSCRIPTION_RULE: RuleDefinition = {
       'Removes Invoice.subscription in favor of Invoice.parent.subscription_details.subscription',
     sourceUrl:
       'https://docs.stripe.com/changelog/basil/2025-03-31/adds-new-parent-field-to-invoicing-objects',
-    ruleVersion: 'v1',
+    ruleVersion: 'v2',
     predicateKind: 'stripe_invoice_subscription_property',
     migrationRequirement:
       'We deprecated the quote, subscription, subscription_details, and subscription_proration_date fields on the Invoice object. Use invoice.parent.subscription_details.subscription (verify invoice.parent.type is subscription_details) instead of invoice.subscription.',
@@ -37,6 +40,7 @@ export const STRIPE_BASIL_INVOICE_SUBSCRIPTION_RULE: RuleDefinition = {
   runPredicate: (files) =>
     scanForMemberAccess(files, {
       propertyName: 'subscription',
+      declaredOn: 'StripeInvoice',
       matchedSymbol: 'invoice.subscription',
     }),
 };

@@ -11,6 +11,8 @@ import { upsertProviderChangeAndRuleVersion } from '../analysis/impact-persisten
 import { STRIPE_BASIL_RETRIEVE_UPCOMING_RULE } from '../analysis/impact/rules/stripe-basil-retrieve-upcoming.js';
 import { STRIPE_CLOVER_SCHEDULE_ITERATIONS_RULE } from '../analysis/impact/rules/stripe-clover-schedule-iterations.js';
 import {
+  captureErrorLogs,
+  everyoneCanWrite,
   fakeGitHubAppAuth,
   fakeGitHubClientWithArchive,
   testAppDeps,
@@ -122,6 +124,7 @@ describe('impact assessments (real database)', () => {
       fullName: 'octocat/hello-world',
       isPrivate: false,
       defaultBranch: 'main',
+      userCanWrite: true,
     };
 
     await upsertInstallationAndRepositories(db.db, {
@@ -360,6 +363,206 @@ describe('impact assessments (real database)', () => {
     await cleanupUser(userId);
   });
 
+  describe('when the saved evidence cannot be read', () => {
+    const cutOff = { schemaVersion: 1, installedSdks: [], clientVersions: [] };
+
+    async function savedVerdicts(analysisRunId: string) {
+      return db.db
+        .select({
+          id: schema.impactAssessments.id,
+          status: schema.impactAssessments.status,
+          reason: schema.impactAssessments.reason,
+        })
+        .from(schema.impactAssessments)
+        .where(eq(schema.impactAssessments.analysisRunId, analysisRunId))
+        .orderBy(schema.impactAssessments.id);
+    }
+
+    it('cut-off evidence never turns an affected repository into "Not affected"', async () => {
+      const { cookie, userId } = await createAuthenticatedUser();
+      const { repositoryId } = await connectRepository(userId);
+      const { app, analysisRunId } = await triggerAnalysis(
+        cookie,
+        repositoryId,
+        affectedFixtureFiles(),
+      );
+      const assess = () =>
+        app.inject({
+          method: 'POST',
+          url: `/analysis-runs/${analysisRunId}/impact-assessments`,
+          headers: { cookie },
+        });
+      await assess();
+      const before = await savedVerdicts(analysisRunId);
+      expect(before.map((verdict) => verdict.status)).toContain('AFFECTED');
+
+      await db.db
+        .update(schema.analysisEvidence)
+        .set({ evidence: cutOff })
+        .where(eq(schema.analysisEvidence.analysisRunId, analysisRunId));
+      const response = await assess();
+
+      expect(response.statusCode).toBe(409);
+      expect(response.json()).toMatchObject({
+        message: 'The saved analysis cannot be read. Analyse the repository again.',
+      });
+      expect(await savedVerdicts(analysisRunId)).toEqual(before);
+
+      await cleanupUser(userId);
+    });
+
+    it.each([
+      ['cut off', cutOff],
+      ['a newer version', { ...cutOff, schemaVersion: 2 }],
+      ['not an object', 'customer-secret'],
+      [
+        'a wrong field',
+        { ...cutOff, installedSdks: [{ packageName: 'customer-secret', resolvedVersion: 18 }] },
+      ],
+    ])('saves no verdict and logs the fields, not the contents: %s', async (_name, evidence) => {
+      const { cookie, userId } = await createAuthenticatedUser();
+      const { repositoryId } = await connectRepository(userId);
+      const { analysisRunId } = await triggerAnalysis(cookie, repositoryId, affectedFixtureFiles());
+      await db.db
+        .update(schema.analysisEvidence)
+        .set({ evidence })
+        .where(eq(schema.analysisEvidence.analysisRunId, analysisRunId));
+      const readingApp = buildApp(
+        testAppDeps({
+          db,
+          githubClient: fakeGitHubClientWithArchive(affectedFixtureFiles()),
+          githubAppAuth: fakeGitHubAppAuth(),
+        }),
+      );
+      const logged = captureErrorLogs(readingApp);
+
+      const response = await readingApp.inject({
+        method: 'POST',
+        url: `/analysis-runs/${analysisRunId}/impact-assessments`,
+        headers: { cookie },
+      });
+
+      expect(response.statusCode).toBe(409);
+      expect(await savedVerdicts(analysisRunId)).toEqual([]);
+      expect(logged).toEqual([expect.stringContaining(analysisRunId)]);
+      expect(logged[0]).toContain('unreadableFields');
+      expect(logged[0]).not.toContain('customer-secret');
+
+      await cleanupUser(userId);
+    });
+
+    /** An assessed repository whose saved evidence is then broken, and an app
+     * to read it with. */
+    async function assessedThenBroken(evidence: unknown) {
+      const { cookie, userId } = await createAuthenticatedUser();
+      const { repositoryId } = await connectRepository(userId);
+      const { app, analysisRunId } = await triggerAnalysis(
+        cookie,
+        repositoryId,
+        affectedFixtureFiles(),
+      );
+      await app.inject({
+        method: 'POST',
+        url: `/analysis-runs/${analysisRunId}/impact-assessments`,
+        headers: { cookie },
+      });
+      await db.db
+        .update(schema.analysisEvidence)
+        .set({ evidence })
+        .where(eq(schema.analysisEvidence.analysisRunId, analysisRunId));
+      const readingApp = buildApp(
+        testAppDeps({
+          db,
+          githubClient: fakeGitHubClientWithArchive({}, everyoneCanWrite),
+          githubAppAuth: fakeGitHubAppAuth(),
+        }),
+      );
+      const logged = captureErrorLogs(readingApp);
+      return { cookie, userId, repositoryId, analysisRunId, app: readingApp, logged };
+    }
+
+    const broken: [string, unknown][] = [
+      ['cut off', cutOff],
+      ['a newer version', { ...cutOff, schemaVersion: 2 }],
+      ['not an object', 'customer-secret'],
+      ['an empty object', { note: 'customer-secret' }],
+    ];
+
+    it.each(broken)('the report loads and says so: %s', async (_name, evidence) => {
+      const { cookie, userId, analysisRunId, app, logged } = await assessedThenBroken(evidence);
+      const saved = await savedVerdicts(analysisRunId);
+
+      const response = await app.inject({
+        method: 'GET',
+        url: `/analysis-runs/${analysisRunId}`,
+        headers: { cookie },
+      });
+
+      expect(response.statusCode).toBe(200);
+      const { analysisRun } = response.json() as {
+        analysisRun: {
+          evidence: unknown;
+          evidenceUnreadable: boolean;
+          assessments: { status: string; reason: string; coverage: unknown }[];
+        };
+      };
+      expect(analysisRun).toMatchObject({ evidence: null, evidenceUnreadable: true });
+      // A proven AFFECTED stays; "Not affected" can no longer be vouched for.
+      const statuses = analysisRun.assessments.map((assessment) => assessment.status);
+      expect(statuses).toContain('AFFECTED');
+      expect(statuses).toContain('UNCERTAIN');
+      expect(statuses).not.toContain('NOT_AFFECTED');
+      expect(analysisRun.assessments).toContainEqual(
+        expect.objectContaining({
+          status: 'UNCERTAIN',
+          coverage: null,
+          reason: expect.stringContaining('cannot be read'),
+        }),
+      );
+      expect(await savedVerdicts(analysisRunId)).toEqual(saved);
+      expect(logged).toEqual([expect.stringContaining(analysisRunId)]);
+      expect(logged[0]).not.toContain('customer-secret');
+
+      await cleanupUser(userId);
+    });
+
+    it.each(broken)('the repository list loads and says so: %s', async (_name, evidence) => {
+      const { cookie, userId, repositoryId, analysisRunId, app, logged } =
+        await assessedThenBroken(evidence);
+      const { repositoryId: neverAnalysed } = await connectRepository(userId);
+
+      const response = await app.inject({
+        method: 'GET',
+        url: '/repositories',
+        headers: { cookie },
+      });
+
+      expect(response.statusCode).toBe(200);
+      const { repositories } = response.json() as {
+        repositories: {
+          id: string;
+          latestAnalysis: {
+            stripe: unknown;
+            evidenceUnreadable: boolean;
+            latestImpactAssessments: { status: string }[];
+          } | null;
+        }[];
+      };
+      expect(repositories.map((repo) => repo.id).sort()).toEqual(
+        [repositoryId, neverAnalysed].sort(),
+      );
+      const latest = repositories.find((repo) => repo.id === repositoryId)?.latestAnalysis;
+      expect(latest).toMatchObject({ stripe: null, evidenceUnreadable: true });
+      const statuses = latest?.latestImpactAssessments.map((assessment) => assessment.status);
+      expect(statuses).toContain('AFFECTED');
+      expect(statuses).not.toContain('NOT_AFFECTED');
+      expect(logged).toEqual([expect.stringContaining(analysisRunId)]);
+      expect(logged[0]).not.toContain('customer-secret');
+
+      await cleanupUser(userId);
+    });
+  });
+
   it('upserting the ProviderChange/RuleVersion definition twice converges to one row each', async () => {
     const first = await upsertProviderChangeAndRuleVersion(
       db.db,
@@ -517,6 +720,41 @@ describe('impact assessments (real database)', () => {
       // in the DB but never returned by any other route.
       expect(retrieveUpcoming?.coverage.schemaVersion).toBe(1);
       expect(retrieveUpcoming?.coverage.workspaces[0]?.applicability).toBe('APPLICABLE');
+
+      await cleanupUser(userId);
+    });
+
+    it('records which version of each rule produced the assessment', async () => {
+      const { cookie, userId } = await createAuthenticatedUser();
+      const { repositoryId } = await connectRepository(userId);
+      const { app, analysisRunId } = await triggerAnalysis(
+        cookie,
+        repositoryId,
+        affectedFixtureFiles(),
+      );
+      await app.inject({
+        method: 'POST',
+        url: `/analysis-runs/${analysisRunId}/impact-assessments`,
+        headers: { cookie },
+      });
+
+      const versions = await db.db
+        .select({
+          rule: schema.ruleVersions.predicateKind,
+          version: schema.ruleVersions.version,
+        })
+        .from(schema.impactAssessments)
+        .innerJoin(
+          schema.ruleVersions,
+          eq(schema.impactAssessments.ruleVersionId, schema.ruleVersions.id),
+        )
+        .where(eq(schema.impactAssessments.analysisRunId, analysisRunId));
+      expect(Object.fromEntries(versions.map(({ rule, version }) => [rule, version]))).toEqual({
+        stripe_invoices_retrieve_upcoming: 'v1',
+        stripe_invoice_subscription_property: 'v2',
+        stripe_subscription_schedule_iterations_param: 'v1',
+        stripe_issuing_authorization_status_reversed: 'v1',
+      });
 
       await cleanupUser(userId);
     });

@@ -1,5 +1,11 @@
 import { and, desc, eq, inArray } from 'drizzle-orm';
 import { schema, type Database } from '@patchwork/db';
+import {
+  postconditionChecksSchema,
+  readStoredJson,
+  type PostconditionCheck,
+} from '@patchwork/db/stored-json';
+import { repositoryAccessibleTo } from '../github/repository-access.js';
 import type { GeneratePatchAttemptResult } from './types.js';
 
 export interface PersistedPatchAttempt {
@@ -11,9 +17,15 @@ export interface PersistedPatchAttempt {
   failureReason: string | null;
   changedFiles: string[];
   diff: string | null;
-  postconditionResult: unknown;
+  postconditionResult: PostconditionCheck[] | null;
   createdAt: Date;
   completedAt: Date | null;
+}
+
+export interface SavedPatchAttempt extends PersistedPatchAttempt {
+  /** Set when check results should be there but are missing or cannot be read:
+   * which fields, for the log. `postconditionResult` is then null. */
+  unreadableCheckFields: string[] | null;
 }
 
 /**
@@ -47,7 +59,7 @@ export async function createPatchAttempt(
     })
     .returning();
   if (!row) throw new Error('failed to persist patch attempt');
-  return row;
+  return { ...row, postconditionResult: params.result.postconditionResult ?? null };
 }
 
 /**
@@ -59,8 +71,8 @@ export async function createPatchAttempt(
 export async function getPatchAttemptsForAssessments(
   db: Database,
   impactAssessmentIds: string[],
-): Promise<Map<string, PersistedPatchAttempt[]>> {
-  const result = new Map<string, PersistedPatchAttempt[]>();
+): Promise<Map<string, SavedPatchAttempt[]>> {
+  const result = new Map<string, SavedPatchAttempt[]>();
   if (impactAssessmentIds.length === 0) return result;
 
   const rows = await db
@@ -71,7 +83,17 @@ export async function getPatchAttemptsForAssessments(
 
   for (const row of rows) {
     const list = result.get(row.impactAssessmentId) ?? [];
-    list.push(row);
+    // Only a prepared fix always has results. One that was refused may have
+    // stopped before any check ran.
+    const checks =
+      row.status === 'GENERATED' || row.postconditionResult !== null
+        ? readStoredJson(postconditionChecksSchema, row.postconditionResult)
+        : null;
+    list.push({
+      ...row,
+      postconditionResult: checks?.readable ? checks.value : null,
+      unreadableCheckFields: checks?.readable === false ? checks.unreadableFields : null,
+    });
     result.set(row.impactAssessmentId, list);
   }
   return result;
@@ -83,8 +105,8 @@ export interface PatchAttemptOwnershipRow {
 }
 
 /**
- * Looks up a PatchAttempt by id, scoped to installations the given user
- * connected -- same ownership-join pattern as getImpactAssessmentForUser,
+ * Looks up a PatchAttempt by id, scoped to repositories the given user
+ * can access -- same ownership-join pattern as getImpactAssessmentForUser,
  * extended one hop further (patch_attempts -> impact_assessments).
  * Returns null (never throws) if the attempt doesn't exist or isn't
  * owned by userId -- never leaks a patch attempt id's existence to a
@@ -118,12 +140,7 @@ export async function getPatchAttemptForUser(
       schema.githubInstallations,
       eq(schema.repositories.installationId, schema.githubInstallations.id),
     )
-    .where(
-      and(
-        eq(schema.patchAttempts.id, patchAttemptId),
-        eq(schema.githubInstallations.connectedByUserId, userId),
-      ),
-    )
+    .where(and(eq(schema.patchAttempts.id, patchAttemptId), repositoryAccessibleTo(db, userId)))
     .limit(1);
 
   return row ?? null;

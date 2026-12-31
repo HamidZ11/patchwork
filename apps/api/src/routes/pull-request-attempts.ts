@@ -10,12 +10,14 @@ import {
   getVerificationRunForPublish,
   isActiveStatus,
 } from '../pull-requests/persistence.js';
+import type { RequireRepositoryAccess } from '../plugins/repository-access.js';
 import { requireAuth } from '../plugins/session.js';
 
 export interface PullRequestAttemptsRoutesDeps {
   db: Database;
   githubClient: GitHubClient;
   githubAppAuth: GitHubAppAuth;
+  requireRepositoryAccess: RequireRepositoryAccess;
 }
 
 /**
@@ -42,7 +44,7 @@ export function registerPullRequestAttemptsRoutes(
 ): void {
   app.post<{ Params: { id: string } }>(
     '/verification-runs/:id/pull-requests',
-    { preHandler: requireAuth },
+    { preHandler: [requireAuth, deps.requireRepositoryAccess('verificationRun', 'write')] },
     async (request, reply) => {
       const verificationRun = await getVerificationRunForPublish(
         deps.db,
@@ -57,7 +59,37 @@ export function registerPullRequestAttemptsRoutes(
 
       const eligibility = checkOfflineEligibility(verificationRun);
       if (eligibility.kind === 'refused') {
-        return reply.status(409).send({ error: 'Conflict', message: eligibility.reason });
+        return reply
+          .status(409)
+          .send({ error: 'Conflict', code: eligibility.code, message: eligibility.reason });
+      }
+      if (eligibility.kind === 'fix_checks_unreadable') {
+        request.log.error(
+          {
+            patchAttemptId: verificationRun.patchAttemptId,
+            unreadableFields: eligibility.unreadableFields,
+          },
+          'saved check results could not be read',
+        );
+        return reply.status(409).send({
+          error: 'Conflict',
+          code: eligibility.kind,
+          message: 'The saved check results for this fix cannot be read. Prepare the fix again.',
+        });
+      }
+      if (eligibility.kind === 'verification_unreadable') {
+        request.log.error(
+          {
+            verificationRunId: verificationRun.id,
+            unreadableFields: eligibility.unreadableFields,
+          },
+          'saved verification record could not be read',
+        );
+        return reply.status(409).send({
+          error: 'Conflict',
+          code: eligibility.kind,
+          message: 'The saved verification record cannot be read. Verify the fix again.',
+        });
       }
 
       const existingAttempts = await getPullRequestAttemptsForPatchAttempt(
@@ -87,6 +119,7 @@ export function registerPullRequestAttemptsRoutes(
           request.log.error({ err: error }, 'failed to check the previous pull request on GitHub');
           return reply.status(502).send({
             error: 'Bad Gateway',
+            code: 'pull_request_unconfirmed',
             message: 'Could not verify the previous pull request’s status on GitHub.',
           });
         }
@@ -99,6 +132,7 @@ export function registerPullRequestAttemptsRoutes(
 
         return reply.status(409).send({
           error: 'Conflict',
+          code: livePr.merged ? 'pull_request_merged' : 'pull_request_closed',
           message: `The previous Patchwork pull request (#${openedAttempt.githubPrNumber}) is no longer open (${livePr.merged ? 'merged' : 'closed'}). Publishing again is not supported yet.`,
           pullRequestAttempt: openedAttempt,
         });
@@ -125,6 +159,7 @@ export function registerPullRequestAttemptsRoutes(
             : `pull request #${assessmentOpened.githubPrNumber}`;
         return reply.status(409).send({
           error: 'Conflict',
+          code: 'already_published',
           message: `Patchwork already opened ${prLabel} for this change from an earlier patch attempt. Publishing a second pull request for the same assessment is not supported.`,
           pullRequestAttempt: assessmentOpened,
         });
@@ -133,6 +168,7 @@ export function registerPullRequestAttemptsRoutes(
       const created = await createPendingPullRequestAttempt(deps.db, {
         patchAttemptId: verificationRun.patchAttemptId,
         verificationRunId: verificationRun.id,
+        requestedByUserId: request.user!.id,
       });
 
       return reply.status(201).send({
@@ -147,7 +183,7 @@ export function registerPullRequestAttemptsRoutes(
 
   app.get<{ Params: { id: string } }>(
     '/pull-request-attempts/:id',
-    { preHandler: requireAuth },
+    { preHandler: [requireAuth, deps.requireRepositoryAccess('pullRequestAttempt', 'read')] },
     async (request, reply) => {
       const attempt = await getPullRequestAttemptForUser(
         deps.db,

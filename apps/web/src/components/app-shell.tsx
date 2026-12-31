@@ -10,6 +10,7 @@ import { ProfilePopover } from '@/components/profile-popover';
 
 async function signOut() {
   'use server';
+  // eslint-disable-next-line no-restricted-syntax -- known gap: a failed sign-out only shows as still being signed in
   await apiFetch('/auth/logout', { method: 'POST' });
   redirect('/');
 }

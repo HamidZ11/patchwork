@@ -37,6 +37,20 @@ export async function findOrCreateUserByGitHubProfile(
   return user;
 }
 
+/**
+ * The GitHub account a Patchwork user is. Kept off `PatchworkUser` (which is
+ * what `/auth/me` returns) because only the install confirmation needs it.
+ */
+export async function getGitHubUserIdForUser(db: Database, userId: string): Promise<number | null> {
+  const [user] = await db
+    .select({ githubUserId: schema.users.githubUserId })
+    .from(schema.users)
+    .where(eq(schema.users.id, userId))
+    .limit(1);
+
+  return user?.githubUserId ?? null;
+}
+
 export async function getUserById(db: Database, userId: string): Promise<PatchworkUser | null> {
   const [user] = await db
     .select({

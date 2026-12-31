@@ -1,5 +1,5 @@
 import { writeFile } from 'node:fs/promises';
-import type { GitHubAppAuth, GitHubClient } from '@patchwork/github';
+import type { AppToken, GitHubAppAuth, GitHubClient, InstallationToken } from '@patchwork/github';
 import { buildFixtureArchive } from './build-fixture-archive.js';
 
 /**
@@ -24,8 +24,14 @@ export function fakeGitHubClient(overrides: Partial<GitHubClient> = {}): GitHubC
     getInstallation: async () => {
       throw new Error('getInstallation not stubbed for this test');
     },
-    listInstallationRepositories: async () => {
-      throw new Error('listInstallationRepositories not stubbed for this test');
+    listUserInstallationRepositories: async () => {
+      throw new Error('listUserInstallationRepositories not stubbed for this test');
+    },
+    getUserRepositoryPermission: async () => {
+      throw new Error('getUserRepositoryPermission not stubbed for this test');
+    },
+    listUserInstallationIds: async () => {
+      throw new Error('listUserInstallationIds not stubbed for this test');
     },
     getBranchCommitSha: async () => {
       throw new Error('getBranchCommitSha not stubbed for this test');
@@ -82,8 +88,8 @@ export function fakeGitHubClientWithArchive(
 
 export function fakeGitHubAppAuth(overrides: Partial<GitHubAppAuth> = {}): GitHubAppAuth {
   return {
-    getAppToken: async () => 'fake-app-token',
-    getInstallationToken: async () => 'fake-installation-token',
+    getAppToken: async () => 'fake-app-token' as AppToken,
+    getInstallationToken: async () => 'fake-installation-token' as InstallationToken,
     ...overrides,
   };
 }

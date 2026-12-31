@@ -1,5 +1,11 @@
 import { desc, inArray } from 'drizzle-orm';
 import { schema, type Database } from '@patchwork/db';
+import {
+  readStoredJson,
+  verificationManifestSchema,
+  type StoredJson,
+  type VerificationManifest,
+} from '@patchwork/db/stored-json';
 
 export interface VerificationStepSummary {
   sequence: number;
@@ -29,6 +35,9 @@ export interface VerificationRunSummary {
   createdAt: Date;
   startedAt: Date | null;
   completedAt: Date | null;
+  /** The record of what a passed run verified, null for any other run. When
+   * it cannot be read, the run no longer proves anything about the fix. */
+  manifest: StoredJson<VerificationManifest> | null;
   steps: VerificationStepSummary[];
 }
 
@@ -99,6 +108,8 @@ export async function getVerificationRunsForPatchAttempts(
       createdAt: run.createdAt,
       startedAt: run.startedAt,
       completedAt: run.completedAt,
+      manifest:
+        run.status === 'PASSED' ? readStoredJson(verificationManifestSchema, run.manifest) : null,
       steps: stepsByRun.get(run.id) ?? [],
     });
     result.set(run.patchAttemptId, list);

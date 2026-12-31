@@ -3,6 +3,7 @@ import { afterAll, describe, expect, it } from 'vitest';
 import { and, eq } from 'drizzle-orm';
 import { loadEnv } from '@patchwork/config';
 import { createDbClient, schema, type DbClient } from '@patchwork/db';
+import type { VerificationManifest } from '@patchwork/db/stored-json';
 import { buildApp } from '../app.js';
 import { createSession } from '../auth/sessions.js';
 import { findOrCreateUserByGitHubProfile } from '../auth/users.js';
@@ -10,7 +11,10 @@ import type { GitHubInstallationInfo, GitHubRepository } from '@patchwork/github
 import { upsertInstallationAndRepositories } from '../github/persistence.js';
 import { STRIPE_BASIL_INVOICE_SUBSCRIPTION_RULE } from '../analysis/impact/rules/stripe-basil-invoice-subscription.js';
 import {
+  captureErrorLogs,
+  everyoneCanWrite,
   fakeGitHubAppAuth,
+  fakeGitHubClient,
   fakeGitHubClientWithArchive,
   testAppDeps,
   uniqueGithubId,
@@ -109,6 +113,7 @@ describe('pull request attempts (real database)', () => {
       fullName: 'octocat/hello-world',
       isPrivate: false,
       defaultBranch: 'main',
+      userCanWrite: true,
     };
 
     await upsertInstallationAndRepositories(db.db, {
@@ -137,6 +142,7 @@ describe('pull request attempts (real database)', () => {
     changedFiles: string[];
   }> {
     const githubClient = fakeGitHubClientWithArchive(affectedFixtureFiles(), {
+      ...everyoneCanWrite,
       getBranchCommitSha: async () => 'a'.repeat(40),
     });
     const app = buildApp(testAppDeps({ db, githubClient, githubAppAuth: fakeGitHubAppAuth() }));
@@ -210,10 +216,22 @@ describe('pull request attempts (real database)', () => {
     return row.id;
   }
 
-  function manifestFor(patchAttemptId: string, diff: string) {
+  function manifestFor(patchAttemptId: string, diff: string): VerificationManifest {
     return {
       version: 1,
+      workingDirectory: '.',
+      runtime: {
+        node: { version: '20', source: 'patchwork_default' },
+        packageManager: { name: 'npm', version: null },
+      },
       patch: { patchAttemptId, diffSha256: createHash('sha256').update(diff).digest('hex') },
+      installCommand: { executable: 'npm', args: ['ci'] },
+      commands: [{ kind: 'test', executable: 'npm', args: ['run', 'test'], timeoutMs: 60_000 }],
+      timeoutPolicy: { perCommandMs: 60_000, totalMs: 120_000 },
+      networkPolicy: {
+        install: { mode: 'allowlist', allowedHosts: ['registry.npmjs.org'] },
+        verify: { mode: 'deny-all' },
+      },
     };
   }
 
@@ -235,7 +253,7 @@ describe('pull request attempts (real database)', () => {
   }
 
   it('returns 401 without a session', async () => {
-    const app = buildApp(testAppDeps({ db }));
+    const app = buildApp(testAppDeps({ db, githubClient: fakeGitHubClient(everyoneCanWrite) }));
     const response = await app.inject({
       method: 'POST',
       url: `/verification-runs/${crypto.randomUUID()}/pull-requests`,
@@ -252,7 +270,7 @@ describe('pull request attempts (real database)', () => {
     });
 
     const { cookie: otherCookie, userId: otherUserId } = await createAuthenticatedUser();
-    const app = buildApp(testAppDeps({ db }));
+    const app = buildApp(testAppDeps({ db, githubClient: fakeGitHubClient(everyoneCanWrite) }));
     const response = await app.inject({
       method: 'POST',
       url: `/verification-runs/${verificationRunId}/pull-requests`,
@@ -273,7 +291,7 @@ describe('pull request attempts (real database)', () => {
       manifest: manifestFor(patchAttemptId, diff),
     });
 
-    const app = buildApp(testAppDeps({ db }));
+    const app = buildApp(testAppDeps({ db, githubClient: fakeGitHubClient(everyoneCanWrite) }));
     const response = await app.inject({
       method: 'POST',
       url: `/verification-runs/${verificationRunId}/pull-requests`,
@@ -289,10 +307,10 @@ describe('pull request attempts (real database)', () => {
     const { repositoryId } = await connectRepository(userId);
     const { patchAttemptId } = await createGeneratedPatchAttempt(cookie, repositoryId);
     const verificationRunId = await seedVerificationRun(patchAttemptId, {
-      manifest: { version: 1, patch: { patchAttemptId, diffSha256: 'mismatched' } },
+      manifest: manifestFor(patchAttemptId, 'a different diff'),
     });
 
-    const app = buildApp(testAppDeps({ db }));
+    const app = buildApp(testAppDeps({ db, githubClient: fakeGitHubClient(everyoneCanWrite) }));
     const response = await app.inject({
       method: 'POST',
       url: `/verification-runs/${verificationRunId}/pull-requests`,
@@ -300,6 +318,265 @@ describe('pull request attempts (real database)', () => {
     });
 
     expect(response.statusCode).toBe(409);
+    await cleanupUser(userId);
+  });
+
+  describe('when the saved verification record cannot be read', () => {
+    /** Each keeps the correct hash wherever it has one, so only the reading
+     * of the record stands between it and a pull request. */
+    const unreadable: [string, (manifest: VerificationManifest) => unknown][] = [
+      // The shape of the two rows left in the development database by an
+      // earlier version of this file: only `version` and `patch`.
+      ['only version and patch', ({ version, patch }) => ({ version, patch })],
+      ['a newer version', (manifest) => ({ ...manifest, version: 2 })],
+      ['not an object', () => 'customer-secret'],
+      ['nothing saved', () => null],
+    ];
+
+    it.each(unreadable)('refuses to publish: %s', async (_name, broken) => {
+      const { cookie, userId } = await createAuthenticatedUser();
+      const { repositoryId } = await connectRepository(userId);
+      const { patchAttemptId, diff } = await createGeneratedPatchAttempt(cookie, repositoryId);
+      const verificationRunId = await seedVerificationRun(patchAttemptId, {
+        manifest: broken(manifestFor(patchAttemptId, diff)),
+      });
+      const app = buildApp(testAppDeps({ db, githubClient: fakeGitHubClient(everyoneCanWrite) }));
+      const logged = captureErrorLogs(app);
+
+      const response = await app.inject({
+        method: 'POST',
+        url: `/verification-runs/${verificationRunId}/pull-requests`,
+        headers: { cookie },
+      });
+
+      expect(response.statusCode).toBe(409);
+      expect(response.json()).toMatchObject({
+        code: 'verification_unreadable',
+        message: 'The saved verification record cannot be read. Verify the fix again.',
+      });
+      const queued = await db.db
+        .select()
+        .from(schema.pullRequestAttempts)
+        .where(eq(schema.pullRequestAttempts.patchAttemptId, patchAttemptId));
+      expect(queued).toEqual([]);
+      expect(logged).toEqual([expect.stringContaining(verificationRunId)]);
+      expect(logged[0]).not.toContain('customer-secret');
+      await cleanupUser(userId);
+    });
+
+    it.each(unreadable)('the report loads and says so: %s', async (_name, broken) => {
+      const { cookie, userId } = await createAuthenticatedUser();
+      const { repositoryId } = await connectRepository(userId);
+      const { analysisRunId, patchAttemptId, diff } = await createGeneratedPatchAttempt(
+        cookie,
+        repositoryId,
+      );
+      const readableId = await seedVerificationRun(patchAttemptId, {
+        manifest: manifestFor(patchAttemptId, diff),
+      });
+      const brokenId = await seedVerificationRun(patchAttemptId, {
+        manifest: broken(manifestFor(patchAttemptId, diff)),
+      });
+      // A run that never passed proves nothing, readable or not.
+      const failedId = await seedVerificationRun(patchAttemptId, { status: 'FAILED' });
+      const app = buildApp(testAppDeps({ db, githubClient: fakeGitHubClient(everyoneCanWrite) }));
+      const logged = captureErrorLogs(app);
+
+      const response = await app.inject({
+        method: 'GET',
+        url: `/analysis-runs/${analysisRunId}`,
+        headers: { cookie },
+      });
+
+      expect(response.statusCode).toBe(200);
+      const { analysisRun } = response.json() as {
+        analysisRun: {
+          assessments: {
+            patchAttempts: { verificationRuns: { id: string; recordUnreadable: boolean }[] }[];
+          }[];
+        };
+      };
+      const runs = analysisRun.assessments
+        .flatMap((assessment) => assessment.patchAttempts)
+        .flatMap((attempt) => attempt.verificationRuns);
+      expect(Object.fromEntries(runs.map((run) => [run.id, run.recordUnreadable]))).toEqual({
+        [readableId]: false,
+        [brokenId]: true,
+        [failedId]: false,
+      });
+      expect(logged).toEqual([expect.stringContaining(brokenId)]);
+      expect(logged[0]).not.toContain('customer-secret');
+      await cleanupUser(userId);
+    });
+  });
+
+  describe('when the saved check results of the fix cannot be read', () => {
+    const unreadable: [string, unknown][] = [
+      ['none saved', null],
+      ['an empty list', []],
+      ['a check that is null', [null]],
+      ['not a list', 'customer-secret'],
+    ];
+
+    it.each(unreadable)('refuses to publish: %s', async (_name, postconditionResult) => {
+      const { cookie, userId } = await createAuthenticatedUser();
+      const { repositoryId } = await connectRepository(userId);
+      const { patchAttemptId, diff } = await createGeneratedPatchAttempt(cookie, repositoryId);
+      const verificationRunId = await seedVerificationRun(patchAttemptId, {
+        manifest: manifestFor(patchAttemptId, diff),
+      });
+      await db.db
+        .update(schema.patchAttempts)
+        .set({ postconditionResult })
+        .where(eq(schema.patchAttempts.id, patchAttemptId));
+      const app = buildApp(testAppDeps({ db, githubClient: fakeGitHubClient(everyoneCanWrite) }));
+      const logged = captureErrorLogs(app);
+
+      const response = await app.inject({
+        method: 'POST',
+        url: `/verification-runs/${verificationRunId}/pull-requests`,
+        headers: { cookie },
+      });
+
+      expect(response.statusCode).toBe(409);
+      expect(response.json()).toMatchObject({
+        code: 'fix_checks_unreadable',
+        message: 'The saved check results for this fix cannot be read. Prepare the fix again.',
+      });
+      const queued = await db.db
+        .select()
+        .from(schema.pullRequestAttempts)
+        .where(eq(schema.pullRequestAttempts.patchAttemptId, patchAttemptId));
+      expect(queued).toEqual([]);
+      expect(logged).toEqual([expect.stringContaining(patchAttemptId)]);
+      expect(logged[0]).not.toContain('customer-secret');
+      await cleanupUser(userId);
+    });
+  });
+
+  describe('every refusal says which one it is, so the report can explain it', () => {
+    async function refusalAfter(options: {
+      patch?: Partial<typeof schema.patchAttempts.$inferInsert>;
+      verificationStatus?: 'FAILED';
+      verifiedDiff?: string;
+      previousPullRequest?: () => Promise<{
+        number: number;
+        url: string;
+        state: 'open' | 'closed';
+        merged: boolean;
+      }>;
+    }) {
+      const { cookie, userId } = await createAuthenticatedUser();
+      const { repositoryId } = await connectRepository(userId);
+      const { patchAttemptId, diff } = await createGeneratedPatchAttempt(cookie, repositoryId);
+      const verificationRunId = await seedVerificationRun(patchAttemptId, {
+        status: options.verificationStatus ?? 'PASSED',
+        manifest: manifestFor(patchAttemptId, options.verifiedDiff ?? diff),
+      });
+      if (options.patch) {
+        await db.db
+          .update(schema.patchAttempts)
+          .set(options.patch)
+          .where(eq(schema.patchAttempts.id, patchAttemptId));
+      }
+      if (options.previousPullRequest) {
+        await db.db.insert(schema.pullRequestAttempts).values({
+          patchAttemptId,
+          verificationRunId,
+          status: 'OPENED',
+          githubPrNumber: 9,
+          githubPrUrl: 'https://github.com/octocat/hello-world/pull/9',
+        });
+      }
+      const app = buildApp(
+        testAppDeps({
+          db,
+          githubAppAuth: fakeGitHubAppAuth(),
+          githubClient: fakeGitHubClient({
+            ...everyoneCanWrite,
+            ...(options.previousPullRequest && { getPullRequest: options.previousPullRequest }),
+          }),
+        }),
+      );
+      const response = await app.inject({
+        method: 'POST',
+        url: `/verification-runs/${verificationRunId}/pull-requests`,
+        headers: { cookie },
+      });
+      const pending = await db.db
+        .select()
+        .from(schema.pullRequestAttempts)
+        .where(eq(schema.pullRequestAttempts.patchAttemptId, patchAttemptId));
+      expect(pending.filter((row) => row.status === 'PENDING')).toEqual([]);
+      await cleanupUser(userId);
+      return { status: response.statusCode, code: (response.json() as { code?: string }).code };
+    }
+    const previous = (merged: boolean) => async () => ({
+      number: 9,
+      url: 'https://github.com/octocat/hello-world/pull/9',
+      state: 'closed' as const,
+      merged,
+    });
+
+    it.each<[string, number, Parameters<typeof refusalAfter>[0]]>([
+      ['fix_not_prepared', 409, { patch: { status: 'REFUSED' } }],
+      ['verification_not_passed', 409, { verificationStatus: 'FAILED' }],
+      ['fix_has_no_changes', 409, { patch: { diff: null } }],
+      ['fix_changed_since_verified', 409, { verifiedDiff: 'a different diff' }],
+      ['forbidden_file', 409, { patch: { changedFiles: ['package.json'] } }],
+      ['pull_request_closed', 409, { previousPullRequest: previous(false) }],
+      ['pull_request_merged', 409, { previousPullRequest: previous(true) }],
+      [
+        'pull_request_unconfirmed',
+        502,
+        {
+          previousPullRequest: async () => {
+            throw new TypeError('fetch failed');
+          },
+        },
+      ],
+    ])('%s', async (code, status, options) => {
+      expect(await refusalAfter(options)).toEqual({ status, code });
+    });
+  });
+
+  it.each<[string | null, Partial<typeof schema.patchAttempts.$inferInsert>, string?]>([
+    [null, {}],
+    ['fix_changed_since_verified', {}, 'a different diff'],
+    ['forbidden_file', { changedFiles: ['package.json'] }],
+    ['fix_has_no_changes', { diff: null }],
+    ['fix_checks_unreadable', { postconditionResult: null }],
+  ])('the report already says the fix would be refused: %s', async (code, patch, verifiedDiff) => {
+    const { cookie, userId } = await createAuthenticatedUser();
+    const { repositoryId } = await connectRepository(userId);
+    const { analysisRunId, patchAttemptId, diff } = await createGeneratedPatchAttempt(
+      cookie,
+      repositoryId,
+    );
+    await seedVerificationRun(patchAttemptId, {
+      manifest: manifestFor(patchAttemptId, verifiedDiff ?? diff),
+    });
+    await db.db
+      .update(schema.patchAttempts)
+      .set({ status: 'GENERATED', ...patch })
+      .where(eq(schema.patchAttempts.id, patchAttemptId));
+    const app = buildApp(testAppDeps({ db, githubClient: fakeGitHubClient(everyoneCanWrite) }));
+
+    const response = await app.inject({
+      method: 'GET',
+      url: `/analysis-runs/${analysisRunId}`,
+      headers: { cookie },
+    });
+
+    const { analysisRun } = response.json() as {
+      analysisRun: { assessments: { patchAttempts: { verificationRuns: object[] }[] }[] };
+    };
+    const [run] = analysisRun.assessments
+      .flatMap((assessment) => assessment.patchAttempts)
+      .flatMap((attempt) => attempt.verificationRuns);
+    expect(run).toMatchObject({ publishRefusal: code });
+    // The record itself stays on the server.
+    expect(run).not.toHaveProperty('manifest');
     await cleanupUser(userId);
   });
 
@@ -311,7 +588,7 @@ describe('pull request attempts (real database)', () => {
       manifest: manifestFor(patchAttemptId, diff),
     });
 
-    const app = buildApp(testAppDeps({ db }));
+    const app = buildApp(testAppDeps({ db, githubClient: fakeGitHubClient(everyoneCanWrite) }));
     const response = await app.inject({
       method: 'POST',
       url: `/verification-runs/${verificationRunId}/pull-requests`,
@@ -328,6 +605,8 @@ describe('pull request attempts (real database)', () => {
       .where(eq(schema.pullRequestAttempts.id, body.pullRequestAttempt.id));
     expect(persisted?.patchAttemptId).toBe(patchAttemptId);
     expect(persisted?.verificationRunId).toBe(verificationRunId);
+    // The worker re-checks this person's access before it writes to GitHub.
+    expect(persisted?.requestedByUserId).toBe(userId);
 
     await cleanupUser(userId);
   });
@@ -340,7 +619,7 @@ describe('pull request attempts (real database)', () => {
       manifest: manifestFor(patchAttemptId, diff),
     });
 
-    const app = buildApp(testAppDeps({ db }));
+    const app = buildApp(testAppDeps({ db, githubClient: fakeGitHubClient(everyoneCanWrite) }));
     const first = await app.inject({
       method: 'POST',
       url: `/verification-runs/${verificationRunId}/pull-requests`,
@@ -391,6 +670,7 @@ describe('pull request attempts (real database)', () => {
         db,
         githubAppAuth: fakeGitHubAppAuth(),
         githubClient: fakeGitHubClientWithArchive(affectedFixtureFiles(), {
+          ...everyoneCanWrite,
           getPullRequest: async () => ({
             number: 7,
             url: 'https://github.com/octocat/hello-world/pull/7',
@@ -445,6 +725,7 @@ describe('pull request attempts (real database)', () => {
         db,
         githubAppAuth: fakeGitHubAppAuth(),
         githubClient: fakeGitHubClientWithArchive(affectedFixtureFiles(), {
+          ...everyoneCanWrite,
           getPullRequest: async () => ({
             number: 9,
             url: 'https://github.com/octocat/hello-world/pull/9',
@@ -533,6 +814,7 @@ describe('pull request attempts (real database)', () => {
     const publishBody = publishResponse.json() as { message: string };
     expect(publishBody.message).toContain('#4');
     expect(publishBody.message).toContain('earlier patch attempt');
+    expect(publishBody).toMatchObject({ code: 'already_published' });
 
     // Refused, not enqueued: the later attempt has no pull request row at all.
     const laterPrRows = await db.db
@@ -629,7 +911,7 @@ describe('pull request attempts (real database)', () => {
       manifest: manifestFor(patchAttemptId, diff),
     });
 
-    const app = buildApp(testAppDeps({ db }));
+    const app = buildApp(testAppDeps({ db, githubClient: fakeGitHubClient(everyoneCanWrite) }));
     const createResponse = await app.inject({
       method: 'POST',
       url: `/verification-runs/${verificationRunId}/pull-requests`,

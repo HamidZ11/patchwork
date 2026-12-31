@@ -4,6 +4,7 @@ import type { DbClient } from '@patchwork/db';
 import type { GitHubAppAuth, GitHubClient } from '@patchwork/github';
 import type { ExplanationModel } from './explanations/types.js';
 import type { CookiePolicy } from './plugins/cookies.js';
+import { createRequireRepositoryAccess } from './plugins/repository-access.js';
 import { registerSessionPlugin } from './plugins/session.js';
 import { registerAnalysesRoutes } from './routes/analyses.js';
 import { registerAuthRoutes } from './routes/auth.js';
@@ -55,12 +56,19 @@ export function buildApp(deps: AppDeps): FastifyInstance {
   });
 
   registerSessionPlugin(app, { db: deps.db.db });
+  app.decorateRequest('canWriteRepository', false);
+  const requireRepositoryAccess = createRequireRepositoryAccess({
+    db: deps.db.db,
+    githubClient: deps.githubClient,
+    githubAppAuth: deps.githubAppAuth,
+  });
 
   registerHealthRoutes(app);
   registerReadyRoutes(app, { db: deps.db });
   registerAuthRoutes(app, {
     db: deps.db.db,
     githubClient: deps.githubClient,
+    githubAppAuth: deps.githubAppAuth,
     githubClientId: deps.githubClientId,
     githubClientSecret: deps.githubClientSecret,
     cookiePolicy: deps.cookiePolicy,
@@ -71,6 +79,7 @@ export function buildApp(deps: AppDeps): FastifyInstance {
     githubClient: deps.githubClient,
     githubAppAuth: deps.githubAppAuth,
     githubAppSlug: deps.githubAppSlug,
+    githubClientId: deps.githubClientId,
     cookiePolicy: deps.cookiePolicy,
     webAppUrl: deps.webAppUrl,
   });
@@ -78,26 +87,31 @@ export function buildApp(deps: AppDeps): FastifyInstance {
     db: deps.db.db,
     githubClient: deps.githubClient,
     githubAppAuth: deps.githubAppAuth,
+    requireRepositoryAccess,
   });
   registerImpactAssessmentsRoutes(app, {
     db: deps.db.db,
     githubClient: deps.githubClient,
     githubAppAuth: deps.githubAppAuth,
+    requireRepositoryAccess,
   });
   registerPatchAttemptsRoutes(app, {
     db: deps.db.db,
     githubClient: deps.githubClient,
     githubAppAuth: deps.githubAppAuth,
+    requireRepositoryAccess,
   });
   registerExplanationsRoutes(app, {
     db: deps.db.db,
     explanationModel: deps.explanationModel,
+    requireRepositoryAccess,
   });
-  registerVerificationRunsRoutes(app, { db: deps.db.db });
+  registerVerificationRunsRoutes(app, { db: deps.db.db, requireRepositoryAccess });
   registerPullRequestAttemptsRoutes(app, {
     db: deps.db.db,
     githubClient: deps.githubClient,
     githubAppAuth: deps.githubAppAuth,
+    requireRepositoryAccess,
   });
 
   return app;

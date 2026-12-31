@@ -3,7 +3,14 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { withExtractedArchiveForVerification } from '@patchwork/archive';
-import type { GitHubAppAuth, GitHubClient } from '@patchwork/github';
+import {
+  askRepositoryPermission,
+  type GitHubAppAuth,
+  type GitHubClient,
+  type InstallationToken,
+  type WriteStep,
+  type WriteToken,
+} from '@patchwork/github';
 import { resolveBotIdentity } from './bot-identity.js';
 import { classifyGitHubError } from './classify.js';
 import { deriveBranchName, deriveCommitMessage, derivePrBody, derivePrTitle } from './policy.js';
@@ -89,6 +96,9 @@ function opened(
 }
 
 /**
+ * Every reason here ends with what to do next: they share one category, so
+ * the report cannot work it out from that.
+ *
  * Re-verifies every eligibility rule server-side, from freshly-read
  * persisted state -- defense in depth alongside the API's own offline
  * checks at enqueue time, since this is the actual point a GitHub write
@@ -107,37 +117,124 @@ function reVerifyEligibility(
         : `pull request #${assessmentOpenedPullRequest.githubPrNumber}`;
     return {
       kind: 'refused',
-      reason: `Patchwork already opened ${prLabel} for this change from an earlier patch attempt -- refusing to open a second pull request for the same assessment`,
+      reason: `Patchwork already opened ${prLabel} for this change from an earlier patch attempt, so it did not open a second one. Review that one instead.`,
     };
   }
   if (context.patchAttemptStatus !== 'GENERATED') {
     return {
       kind: 'refused',
-      reason: `patch attempt status is ${context.patchAttemptStatus}, not GENERATED -- nothing to publish`,
+      reason: `This fix was not prepared successfully (its status is ${context.patchAttemptStatus}), so nothing was published. Prepare the fix again, then verify it.`,
     };
   }
   if (!context.diff || context.changedFiles.length === 0) {
-    return { kind: 'refused', reason: 'patch attempt has no diff to publish' };
+    return {
+      kind: 'refused',
+      reason:
+        'This fix changes nothing, so nothing was published. Prepare the fix again, then verify it.',
+    };
   }
   if (context.verificationRunStatus !== 'PASSED') {
     return {
       kind: 'refused',
-      reason: `verification run status is ${context.verificationRunStatus}, not PASSED -- only a passed sandbox verification may authorize publication`,
+      reason: `This fix has not passed its sandbox verification (its status is ${context.verificationRunStatus}), so nothing was published. Verify the fix again.`,
+    };
+  }
+  if (context.postconditionChecks === null) {
+    return {
+      kind: 'refused',
+      reason:
+        'The saved check results for this fix are missing or cannot be read, so nothing was published. Prepare the fix again, then verify it.',
+    };
+  }
+  if (context.verificationDiffSha256 === null) {
+    return {
+      kind: 'refused',
+      reason:
+        'The saved verification record cannot be read, so nothing was published. Verify the fix again.',
     };
   }
   const actualDiffSha256 = createHash('sha256').update(context.diff).digest('hex');
   if (context.verificationDiffSha256 !== actualDiffSha256) {
     return {
       kind: 'refused',
-      reason: 'the verified diff hash does not match the current patch attempt diff',
+      reason:
+        'This fix is not the one that was verified, so nothing was published. Verify the fix again.',
     };
   }
   for (const path of context.changedFiles) {
     if (FORBIDDEN_PATH_PATTERNS.some((pattern) => pattern.test(path))) {
-      return { kind: 'refused', reason: `${path} is a forbidden path for automatic publication` };
+      return {
+        kind: 'refused',
+        reason: `This fix changes ${path}, which Patchwork never publishes automatically. Make this change by hand, using the diff above.`,
+      };
     }
   }
   return { kind: 'ok', diff: context.diff };
+}
+
+/**
+ * A token for `step` if GitHub confirms, now, that the person who asked for
+ * this pull request can write to the repository; otherwise the outcome to
+ * stop with. This is the only place a WriteToken is made, and every GitHub
+ * call that writes needs one for its own step. The API checked this when the
+ * request was queued, but any amount of time can pass before the worker gets
+ * here, so it is asked again immediately before each step that writes. Never
+ * cached.
+ */
+async function confirmRequesterCanWrite<Step extends WriteStep>(
+  _step: Step,
+  context: PublishContext,
+  deps: PublishDeps,
+  installationToken: InstallationToken,
+  written: { branchName: string; commitSha: string } | null = null,
+): Promise<
+  { kind: 'confirmed'; token: WriteToken<Step> } | { kind: 'refused'; outcome: PublishOutcome }
+> {
+  const stop = (outcome: PublishOutcome) => ({
+    kind: 'refused' as const,
+    outcome: { ...outcome, ...written },
+  });
+  const { requestedBy, repositoryFullName } = context;
+  if (requestedBy === null) {
+    return stop(
+      refused(
+        'REQUESTER_NOT_PERMITTED',
+        'there is no record of who asked for this pull request, so their write access could not be checked -- ask for it again',
+      ),
+    );
+  }
+
+  const permission = await askRepositoryPermission(
+    {
+      githubClient: deps.githubClient,
+      getInstallationToken: deps.githubAppAuth.getInstallationToken,
+    },
+    {
+      owner: context.repositoryOwner,
+      name: context.repositoryName,
+      githubInstallationId: context.githubInstallationId,
+      ...requestedBy,
+    },
+  );
+  switch (permission) {
+    case 'write':
+      return { kind: 'confirmed', token: installationToken as WriteToken<Step> };
+    case 'unavailable':
+      return stop(
+        failed(
+          'REQUESTER_ACCESS_UNCONFIRMED',
+          `GitHub could not confirm that @${requestedBy.githubLogin} still has write access to ${repositoryFullName}, so Patchwork did not open a pull request. Try again shortly.`,
+        ),
+      );
+    case 'read':
+    case 'denied':
+      return stop(
+        refused(
+          'REQUESTER_NOT_PERMITTED',
+          `GitHub says @${requestedBy.githubLogin}, who asked for this pull request, does not have write access to ${repositoryFullName}, so Patchwork did not open it.`,
+        ),
+      );
+  }
 }
 
 /**
@@ -152,7 +249,7 @@ async function buildNewCommit(
   context: PublishContext,
   diff: string,
   deps: PublishDeps,
-  installationToken: string,
+  installationToken: InstallationToken,
 ): Promise<{ kind: 'ok'; commitSha: string } | { kind: 'failed'; outcome: PublishOutcome }> {
   const downloadDir = await mkdtemp(join(tmpdir(), 'patchwork-pr-download-'));
   const archivePath = join(downloadDir, 'archive.tar.gz');
@@ -206,6 +303,9 @@ async function buildNewCommit(
     await rm(downloadDir, { recursive: true, force: true });
   }
 
+  const permission = await confirmRequesterCanWrite('commit', context, deps, installationToken);
+  if (permission.kind === 'refused') return { kind: 'failed', outcome: permission.outcome };
+
   try {
     const baseTreeSha = await deps.githubClient.getCommitTreeSha(
       context.repositoryOwner,
@@ -220,7 +320,7 @@ async function buildNewCommit(
         context.repositoryOwner,
         context.repositoryName,
         Buffer.from(content, 'utf-8').toString('base64'),
-        installationToken,
+        permission.token,
       );
       entries.push({ path, blobSha });
     }
@@ -230,7 +330,7 @@ async function buildNewCommit(
       context.repositoryName,
       baseTreeSha,
       entries,
-      installationToken,
+      permission.token,
     );
 
     const author = await resolveBotIdentity(deps.githubClient, deps.appSlug);
@@ -243,7 +343,7 @@ async function buildNewCommit(
         parentShas: [context.analysedCommitSha],
         author,
       },
-      installationToken,
+      permission.token,
     );
 
     return { kind: 'ok', commitSha };
@@ -270,7 +370,7 @@ export async function publishPullRequest(
   if (eligibility.kind === 'refused') return refused('POLICY_REFUSAL', eligibility.reason);
   const { diff } = eligibility;
 
-  let installationToken: string;
+  let installationToken: InstallationToken;
   try {
     installationToken = await deps.githubAppAuth.getInstallationToken(context.githubInstallationId);
   } catch (error) {
@@ -296,7 +396,7 @@ export async function publishPullRequest(
   if (currentHeadSha !== context.analysedCommitSha) {
     return refused(
       'STALE_BASE',
-      `the repository's default branch has moved since this patch was analysed (analysed ${context.analysedCommitSha.slice(0, 7)}, current default branch is at ${currentHeadSha.slice(0, 7)}) -- re-analyse and re-verify before publishing`,
+      `The repository's default branch has moved since this fix was analysed (from ${context.analysedCommitSha.slice(0, 7)} to ${currentHeadSha.slice(0, 7)}), so nothing was published.`,
     );
   }
 
@@ -356,13 +456,16 @@ export async function publishPullRequest(
       commitSha = built.commitSha;
     }
 
+    const permission = await confirmRequesterCanWrite('branch', context, deps, installationToken);
+    if (permission.kind === 'refused') return permission.outcome;
+
     try {
       await deps.githubClient.createBranchRef(
         context.repositoryOwner,
         context.repositoryName,
         branchName,
         commitSha,
-        installationToken,
+        permission.token,
       );
     } catch (error) {
       const { category, reason } = classifyGitHubError(error, 'branch_ref');
@@ -385,6 +488,15 @@ export async function publishPullRequest(
       return opened(branchName, commitSha, existing.number, existing.url);
     }
 
+    const permission = await confirmRequesterCanWrite(
+      'pull_request',
+      context,
+      deps,
+      installationToken,
+      { branchName, commitSha },
+    );
+    if (permission.kind === 'refused') return permission.outcome;
+
     const created = await deps.githubClient.createPullRequest(
       context.repositoryOwner,
       context.repositoryName,
@@ -394,7 +506,7 @@ export async function publishPullRequest(
         head: branchName,
         base: context.defaultBranch,
       },
-      installationToken,
+      permission.token,
     );
     return opened(branchName, commitSha, created.number, created.url);
   } catch (error) {

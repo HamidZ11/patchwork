@@ -1,8 +1,9 @@
 import Link from 'next/link';
 import { notFound } from 'next/navigation';
 import { ArrowLeft, ArrowRight, Lock } from 'lucide-react';
+import { AccessUnconfirmed } from '@/components/access-unconfirmed';
 import { buttonVariantClassName } from '@/components/button-styles';
-import { ErrorBanner } from '@/components/error-banner';
+import { ErrorBanner, WarningNotice } from '@/components/error-banner';
 import { FormSubmitButton } from '@/components/form-submit-button';
 import { apiFetch } from '@/lib/api';
 import { analyseRepository } from '../actions';
@@ -46,12 +47,14 @@ import { PAGE_GRID, PAGE_MAIN, Section } from '../section';
  * out of it -- identical authorization, no new API surface. A repository the
  * list does not return is a 404, never someone else's data. The rest of the
  * list is used for one thing: the estate-wide change numbers and counts, so
- * `02` here is `02` on the index.
+ * `02` here is `02` on the index. Null means the API could not confirm
+ * access with GitHub (503).
  */
 async function loadRepositories(
   id: string,
-): Promise<{ repo: Repository; repositories: Repository[] }> {
+): Promise<{ repo: Repository; repositories: Repository[] } | null> {
   const response = await apiFetch('/repositories');
+  if (response.status === 503) return null;
   if (!response.ok) throw new Error(`Failed to load repositories (${response.status})`);
   const { repositories } = (await response.json()) as { repositories: Repository[] };
   const repo = repositories.find((candidate) => candidate.id === id);
@@ -325,6 +328,8 @@ function Snapshot({ analysis }: { analysis: LatestAnalysis | null }) {
             <span className="font-sans text-fg-tertiary"> declared</span>
           )}
         </>
+      ) : analysis.evidenceUnreadable ? (
+        'Could not be read'
       ) : analysis.status === 'completed' ? (
         'Not detected'
       ) : (
@@ -394,7 +399,9 @@ export default async function RepositoryPage({
   searchParams: Promise<{ error?: string }>;
 }) {
   const [{ id }, { error }] = await Promise.all([params, searchParams]);
-  const { repo, repositories } = await loadRepositories(id);
+  const loaded = await loadRepositories(id);
+  if (!loaded) return <AccessUnconfirmed />;
+  const { repo, repositories } = loaded;
   const state = computeImpactState(repo);
   const analysis = repo.latestAnalysis;
   const { changes } = buildRepositoryIndex(repositories);
@@ -435,6 +442,15 @@ export default async function RepositoryPage({
       {error && (
         <div className="mt-6">
           <ErrorBanner code={error} />
+        </div>
+      )}
+
+      {analysis?.evidenceUnreadable && (
+        <div className="mt-6">
+          <WarningNotice>
+            Part of the saved analysis cannot be read. Choose “
+            {hasVerdict(state) ? 'Re-analyse' : 'Retry analysis'}” to replace it.
+          </WarningNotice>
         </div>
       )}
 

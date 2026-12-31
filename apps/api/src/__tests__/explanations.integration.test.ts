@@ -2,6 +2,7 @@ import { afterAll, describe, expect, it } from 'vitest';
 import { and, eq } from 'drizzle-orm';
 import { loadEnv } from '@patchwork/config';
 import { createDbClient, schema, type DbClient } from '@patchwork/db';
+import type { VerificationManifest } from '@patchwork/db/stored-json';
 import { buildApp } from '../app.js';
 import { createSession } from '../auth/sessions.js';
 import { findOrCreateUserByGitHubProfile } from '../auth/users.js';
@@ -15,6 +16,7 @@ import {
   type FollowUpInput,
 } from '../explanations/types.js';
 import {
+  captureErrorLogs,
   fakeExplanationModel,
   fakeGitHubAppAuth,
   fakeGitHubClientWithArchive,
@@ -130,6 +132,7 @@ describe('impact explanations (real database)', () => {
       fullName: 'octocat/hello-world',
       isPrivate: false,
       defaultBranch: 'main',
+      userCanWrite: true,
     };
     await upsertInstallationAndRepositories(db.db, {
       installation,
@@ -374,7 +377,9 @@ describe('impact explanations (real database)', () => {
     // softened one -- there is no path by which "UNCERTAIN" reaches the model
     // as "probably unaffected".
     expect(seen?.verdict).toBe('UNCERTAIN');
-    expect(seen?.applicability.some((entry) => entry.applicability === 'UNKNOWN')).toBe(true);
+    expect(seen?.applicability).toContainEqual(
+      expect.objectContaining({ applicability: 'UNKNOWN' }),
+    );
 
     await cleanupUser(userId);
   });
@@ -605,6 +610,174 @@ describe('impact explanations (real database)', () => {
     expect(seen?.remediation.supported).toBe(true);
 
     await cleanupUser(userId);
+  });
+
+  describe('when a saved record cannot be read', () => {
+    const checks = [{ name: 'source parses', passed: true, detail: 'src/billing.ts' }];
+    const manifest = {
+      version: 1,
+      workingDirectory: '.',
+      runtime: {
+        node: { version: '20', source: 'patchwork_default' },
+        packageManager: { name: 'npm', version: null },
+      },
+      patch: { patchAttemptId: 'patch', diffSha256: 'hash' },
+      installCommand: { executable: 'npm', args: ['ci'] },
+      commands: [],
+      timeoutPolicy: { perCommandMs: 1, totalMs: 1 },
+      networkPolicy: {
+        install: { mode: 'allowlist', allowedHosts: [] },
+        verify: { mode: 'deny-all' },
+      },
+    } satisfies VerificationManifest;
+
+    /**
+     * What both endpoints tell the model about an affected change with a
+     * prepared fix and a passed verification, after one record is broken.
+     */
+    async function toldAfterBreaking(broken: {
+      evidence?: unknown;
+      coverage?: unknown;
+      checks?: unknown;
+      manifest?: unknown;
+    }) {
+      const { cookie, userId } = await createAuthenticatedUser();
+      const { repositoryId } = await connectRepository(userId);
+      const { analysisRunId } = await analyse(cookie, repositoryId, affectedFixtureFiles());
+      const assessment = await getAssessment(analysisRunId, INVOICE_RULE);
+      const [patch] = await db.db
+        .insert(schema.patchAttempts)
+        .values({
+          impactAssessmentId: assessment.id,
+          transformationKind: 'test',
+          transformationVersion: 'v1',
+          status: 'GENERATED',
+          postconditionResult: 'checks' in broken ? broken.checks : checks,
+        })
+        .returning({ id: schema.patchAttempts.id });
+      const [verification] = await db.db
+        .insert(schema.verificationRuns)
+        .values({
+          patchAttemptId: patch!.id,
+          status: 'PASSED',
+          manifest: 'manifest' in broken ? broken.manifest : manifest,
+        })
+        .returning({ id: schema.verificationRuns.id });
+      await db.db.insert(schema.verificationSteps).values({
+        verificationRunId: verification!.id,
+        sequence: 1,
+        kind: 'test',
+        command: 'npm run test',
+        status: 'PASSED',
+      });
+      if ('evidence' in broken) {
+        await db.db
+          .update(schema.analysisEvidence)
+          .set({ evidence: broken.evidence })
+          .where(eq(schema.analysisEvidence.analysisRunId, analysisRunId));
+      }
+      if ('coverage' in broken) {
+        await db.db
+          .update(schema.impactAssessments)
+          .set({ coverage: broken.coverage })
+          .where(eq(schema.impactAssessments.id, assessment.id));
+      }
+
+      const told: ExplanationContext[] = [];
+      const app = buildApp(
+        testAppDeps({
+          db,
+          explanationModel: fakeExplanationModel({
+            generate: async (context) => {
+              told.push(context);
+              return {
+                explanation: { summary: 's', whyItMatters: 'w', nextStep: 'n' },
+                usage: null,
+              };
+            },
+            answerFollowUp: async (input) => {
+              told.push(input.context);
+              return { answer: 'a', usage: null };
+            },
+          }),
+        }),
+      );
+      const logged = captureErrorLogs(app);
+      const explained = await app.inject({
+        method: 'POST',
+        url: `/impact-assessments/${assessment.id}/explanation`,
+        headers: { cookie },
+      });
+      const answered = await app.inject({
+        method: 'POST',
+        url: `/impact-assessments/${assessment.id}/explanation/follow-ups`,
+        headers: { cookie, 'content-type': 'application/json' },
+        payload: JSON.stringify({ question: 'Did it pass?' }),
+      });
+      expect([explained.statusCode, answered.statusCode]).toEqual([201, 200]);
+      expect(told).toHaveLength(2);
+      expect(told[1]).toEqual(told[0]);
+      await cleanupUser(userId);
+      return { context: told[0]!, logged, assessmentId: assessment.id };
+    }
+
+    function expectLogged(logged: string[], assessmentId: string, record: string) {
+      expect(logged).toHaveLength(2); // one per request
+      for (const line of logged) {
+        expect(line).toContain(assessmentId);
+        expect(line).toContain(record);
+        expect(line).toContain('unreadableFields');
+        expect(line).not.toContain('customer-secret');
+      }
+    }
+
+    it('tells the model everything, and logs nothing, when all of it can be read', async () => {
+      const { context, logged } = await toldAfterBreaking({});
+      expect(JSON.stringify(context)).not.toContain('UNREADABLE');
+      expect(context.installedStripeSdk).toHaveLength(1);
+      expect(context.verification).toEqual({
+        status: 'PASSED',
+        steps: [{ kind: 'test', status: 'PASSED', notRun: false }],
+      });
+      expect(logged).toEqual([]);
+    });
+
+    it.each<[string, unknown]>([
+      ['only version and patch', { version: 1, patch: manifest.patch }],
+      ['not an object', 'customer-secret'],
+      ['nothing saved', null],
+    ])('never says a verification passed: %s', async (_name, broken) => {
+      const { context, logged, assessmentId } = await toldAfterBreaking({ manifest: broken });
+      expect(context.verification).toEqual({ status: 'UNREADABLE', steps: [] });
+      expect(JSON.stringify(context)).not.toContain('PASSED');
+      expectLogged(logged, assessmentId, 'verification record');
+    });
+
+    it.each<[string, unknown]>([
+      ['cut off', { schemaVersion: 1 }],
+      ['not an object', 'customer-secret'],
+    ])('never says no Stripe SDK was found: %s', async (_name, evidence) => {
+      const { context, logged, assessmentId } = await toldAfterBreaking({ evidence });
+      expect(context.installedStripeSdk).toBe('UNREADABLE');
+      expectLogged(logged, assessmentId, 'stripe evidence');
+    });
+
+    it.each<[string, unknown]>([
+      ['none saved', null],
+      ['not a list', 'customer-secret'],
+    ])('never says a fix is ready without its check results: %s', async (_name, broken) => {
+      const { context, logged, assessmentId } = await toldAfterBreaking({ checks: broken });
+      expect(context.remediation.latestAttemptStatus).toBe('CHECK_RESULTS_UNREADABLE');
+      expectLogged(logged, assessmentId, 'check results');
+    });
+
+    it('never says no workspace was checked', async () => {
+      const { context, logged, assessmentId } = await toldAfterBreaking({
+        coverage: { workspaces: 'customer-secret' },
+      });
+      expect(context.applicability).toBe('UNREADABLE');
+      expectLogged(logged, assessmentId, 'coverage');
+    });
   });
 
   describe('follow-up questions', () => {

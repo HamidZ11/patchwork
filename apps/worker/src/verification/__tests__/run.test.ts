@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest';
+import type { InstallationToken } from '@patchwork/github';
 import { createFakeSandboxRunner } from './fake-sandbox-runner.js';
 import { fakeGitHubAppAuth, fakeGitHubClientWithArchive } from '../../__tests__/fixtures.js';
 import { runVerification } from '../run.js';
@@ -257,7 +258,7 @@ describe('runVerification', () => {
       sandboxRunner,
       githubClient: fakeGitHubClientWithArchive(REPO_FILES),
       githubAppAuth: fakeGitHubAppAuth({
-        getInstallationToken: async () => 'super-secret-installation-token',
+        getInstallationToken: async () => 'super-secret-installation-token' as InstallationToken,
       }),
     });
 

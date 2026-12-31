@@ -271,6 +271,16 @@ than self-host) — a security boundary, not a scaling one. See
 - Whether `apps/api` and `apps/worker` remain separate deployable processes
   or are ever split further — not expected before this needs revisiting.
 
+## Open bugs
+
+None recorded.
+
+Fixed: the AI explanations bug noted here on 2026-12-31, where the model was
+told no Stripe SDK was found, or that a verification had passed, when the
+saved record could not be read. It is now sent `UNREADABLE` in place of that
+fact, and the wrong fields are logged without their contents
+(`apps/api/src/explanations/persistence.ts`).
+
 ## Deferred
 
 Any design for API-change ingestion, impact analysis, patch generation, or

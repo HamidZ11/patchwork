@@ -1,7 +1,11 @@
 import { and, desc, eq, inArray } from 'drizzle-orm';
 import { schema, type Database } from '@patchwork/db';
-import type { StripeEvidence } from './evidence/types.js';
-import { STRIPE_EVIDENCE_SCHEMA_VERSION } from './evidence/types.js';
+import { repositoryAccessibleTo } from '../github/repository-access.js';
+import {
+  readSavedEvidence,
+  STRIPE_EVIDENCE_SCHEMA_VERSION,
+  type StripeEvidence,
+} from './evidence/types.js';
 
 export interface RepositoryForAnalysis {
   id: string;
@@ -12,9 +16,9 @@ export interface RepositoryForAnalysis {
 }
 
 /**
- * Looks up a repository by our internal id, scoped to installations the
- * given user connected. Returns null (never throws) if the repository
- * doesn't exist OR belongs to someone else's installation -- callers
+ * Looks up a repository by our internal id, scoped to repositories the
+ * given user can access. Returns null (never throws) if the repository
+ * doesn't exist OR the user has no access to it -- callers
  * should treat both the same way (404), so a repository id's existence is
  * never leaked to a non-owner.
  */
@@ -36,12 +40,7 @@ export async function getRepositoryForUser(
       schema.githubInstallations,
       eq(schema.repositories.installationId, schema.githubInstallations.id),
     )
-    .where(
-      and(
-        eq(schema.repositories.id, repositoryId),
-        eq(schema.githubInstallations.connectedByUserId, userId),
-      ),
-    )
+    .where(and(eq(schema.repositories.id, repositoryId), repositoryAccessibleTo(db, userId)))
     .limit(1);
 
   return row ?? null;
@@ -167,6 +166,9 @@ export interface LatestAnalysis {
   startedAt: Date;
   completedAt: Date | null;
   stripe: LatestAnalysisStripeSummary | null;
+  /** Set when the saved evidence could not be read: which fields, for the log.
+   * `stripe` is then null because it is unknown, not because there is none. */
+  unreadableEvidenceFields: string[] | null;
 }
 
 /**
@@ -210,8 +212,8 @@ export async function getLatestAnalysisForRepositories(
   for (const row of rows) {
     if (latest.has(row.repositoryId)) continue;
 
-    const evidence = row.evidence as StripeEvidence | null;
-    const firstSdk = evidence?.installedSdks[0];
+    const evidence = readSavedEvidence(row.status, row.evidence);
+    const firstSdk = evidence?.readable ? evidence.value.installedSdks[0] : undefined;
 
     latest.set(row.repositoryId, {
       analysisRunId: row.analysisRunId,
@@ -226,6 +228,7 @@ export async function getLatestAnalysisForRepositories(
             workspacePath: firstSdk.workspacePath,
           }
         : null,
+      unreadableEvidenceFields: evidence?.readable === false ? evidence.unreadableFields : null,
     });
   }
   return latest;

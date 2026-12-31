@@ -1,6 +1,8 @@
 import { and, eq, inArray } from 'drizzle-orm';
 import { schema, type Database } from '@patchwork/db';
-import type { StripeEvidence } from './evidence/types.js';
+import type { StoredJson } from '@patchwork/db/stored-json';
+import { repositoryAccessibleTo } from '../github/repository-access.js';
+import { readSavedEvidence, type StripeEvidence } from './evidence/types.js';
 import {
   impactCoverageSchema,
   type Finding,
@@ -16,14 +18,14 @@ export interface AnalysisRunForImpactAssessment {
   repositoryName: string;
   githubInstallationId: number;
   commitSha: string;
-  evidence: StripeEvidence | null;
+  evidence: StoredJson<StripeEvidence> | null;
 }
 
 /**
- * Looks up an AnalysisRun by id, scoped to installations the given user
- * connected -- mirrors getRepositoryForUser's join-and-scope-by-owner.
- * Returns null (never throws) if the run doesn't exist OR its repository
- * belongs to someone else's installation, so a run id's existence is
+ * Looks up an AnalysisRun by id, scoped to repositories the given user
+ * can access -- mirrors getRepositoryForUser's join-and-scope-by-owner.
+ * Returns null (never throws) if the run doesn't exist OR the user
+ * has no access to its repository, so a run id's existence is
  * never leaked to a non-owner. Also carries the run's persisted
  * StripeEvidence (null if the run never produced any, e.g. status
  * 'failed') and enough repository identity to re-download its archive.
@@ -60,16 +62,11 @@ export async function getAnalysisRunForUser(
       schema.analysisEvidence,
       eq(schema.analysisEvidence.analysisRunId, schema.analysisRuns.id),
     )
-    .where(
-      and(
-        eq(schema.analysisRuns.id, analysisRunId),
-        eq(schema.githubInstallations.connectedByUserId, userId),
-      ),
-    )
+    .where(and(eq(schema.analysisRuns.id, analysisRunId), repositoryAccessibleTo(db, userId)))
     .limit(1);
 
   if (!row) return null;
-  return { ...row, evidence: (row.evidence as StripeEvidence | null) ?? null };
+  return { ...row, evidence: readSavedEvidence(row.status, row.evidence) };
 }
 
 export interface ImpactAssessmentForRemediation {
@@ -84,8 +81,8 @@ export interface ImpactAssessmentForRemediation {
 }
 
 /**
- * Looks up an ImpactAssessment by id, scoped to installations the given
- * user connected -- same ownership-join pattern as
+ * Looks up an ImpactAssessment by id, scoped to repositories the given
+ * user can access -- same ownership-join pattern as
  * getAnalysisRunForUser, extended one hop further (impact_assessments ->
  * rule_versions, for predicate_kind) since remediation needs to know
  * *which* rule this assessment is for, not just whether the run belongs
@@ -130,10 +127,7 @@ export async function getImpactAssessmentForUser(
       eq(schema.repositories.installationId, schema.githubInstallations.id),
     )
     .where(
-      and(
-        eq(schema.impactAssessments.id, impactAssessmentId),
-        eq(schema.githubInstallations.connectedByUserId, userId),
-      ),
+      and(eq(schema.impactAssessments.id, impactAssessmentId), repositoryAccessibleTo(db, userId)),
     )
     .limit(1);
 
@@ -152,6 +146,22 @@ export async function getImpactAssessmentForUser(
       line: finding.line,
       matchedSymbol: finding.matchedSymbol,
     })),
+  };
+}
+
+/**
+ * What an assessment still proves once its run's evidence cannot be read.
+ * AFFECTED rests on usages found in the code, so it stands. "Not affected"
+ * can come from evidence with a piece missing, so it is no longer proven and
+ * is presented as UNCERTAIN. Only the presentation: the saved row is kept.
+ */
+function withoutEvidence<T extends { status: string; reason: string }>(assessment: T): T {
+  if (assessment.status !== 'NOT_AFFECTED') return assessment;
+  return {
+    ...assessment,
+    status: 'UNCERTAIN',
+    reason:
+      'The saved Stripe details for this analysis cannot be read, so Patchwork cannot confirm that this change does not affect the repository.',
   };
 }
 
@@ -189,7 +199,7 @@ export interface AnalysisRunDetail {
   completedAt: Date | null;
   repositoryFullName: string;
   commitSha: string;
-  evidence: StripeEvidence | null;
+  evidence: StoredJson<StripeEvidence> | null;
   assessments: AssessmentDetail[];
 }
 
@@ -236,12 +246,7 @@ export async function getAnalysisRunDetail(
       schema.analysisEvidence,
       eq(schema.analysisEvidence.analysisRunId, schema.analysisRuns.id),
     )
-    .where(
-      and(
-        eq(schema.analysisRuns.id, analysisRunId),
-        eq(schema.githubInstallations.connectedByUserId, userId),
-      ),
-    )
+    .where(and(eq(schema.analysisRuns.id, analysisRunId), repositoryAccessibleTo(db, userId)))
     .limit(1);
 
   if (!run) return null;
@@ -288,12 +293,14 @@ export async function getAnalysisRunDetail(
     findingsByAssessment.set(finding.impactAssessmentId, list);
   }
 
+  const evidence = readSavedEvidence(run.status, run.evidence);
+
   return {
     ...run,
-    evidence: (run.evidence as StripeEvidence | null) ?? null,
+    evidence,
     assessments: assessmentRows.map((row) => {
       const parsedCoverage = impactCoverageSchema.safeParse(row.coverage);
-      return {
+      const assessment = {
         id: row.id,
         status: row.status,
         reason: row.reason,
@@ -304,6 +311,10 @@ export async function getAnalysisRunDetail(
         migrationRequirement: row.migrationRequirement,
         predicateKind: row.predicateKind,
       };
+      if (evidence?.readable !== false) return assessment;
+      const shown = withoutEvidence(assessment);
+      // The breakdown explains the verdict it was saved with, not this one.
+      return shown === assessment ? assessment : { ...shown, coverage: null };
     }),
   };
 }
@@ -434,10 +445,12 @@ export interface LatestImpactAssessmentSummary {
  * Multiple rules can now exist, so each run may have several assessments
  * (one per rule) -- (analysis_run_id, rule_version_id) uniqueness still
  * guarantees at most one assessment per (run, rule) pair, but not per run.
+ * `unreadableRunIds` are the runs whose saved evidence could not be read.
  */
 export async function getImpactAssessmentsForAnalysisRuns(
   db: Database,
   analysisRunIds: string[],
+  unreadableRunIds: ReadonlySet<string>,
 ): Promise<Map<string, LatestImpactAssessmentSummary[]>> {
   if (analysisRunIds.length === 0) return new Map();
 
@@ -483,12 +496,13 @@ export async function getImpactAssessmentsForAnalysisRuns(
   const result = new Map<string, LatestImpactAssessmentSummary[]>();
   for (const row of assessmentRows) {
     const list = result.get(row.analysisRunId) ?? [];
-    list.push({
+    const summary = {
       providerChangeTitle: row.providerChangeTitle,
       status: row.status,
       reason: row.reason,
       findings: findingsByAssessment.get(row.id) ?? [],
-    });
+    };
+    list.push(unreadableRunIds.has(row.analysisRunId) ? withoutEvidence(summary) : summary);
     result.set(row.analysisRunId, list);
   }
   return result;

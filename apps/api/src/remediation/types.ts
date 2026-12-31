@@ -1,13 +1,10 @@
+import type { PostconditionCheck } from '@patchwork/db/stored-json';
 import type { ExtractedFile } from '../analysis/archive.js';
 import type { Finding } from '../analysis/impact/types.js';
 
-export type PatchAttemptStatus = 'GENERATED' | 'REFUSED' | 'FAILED';
+export type { PostconditionCheck };
 
-export interface PostconditionCheck {
-  name: string;
-  passed: boolean;
-  detail: string;
-}
+export type PatchAttemptStatus = 'GENERATED' | 'REFUSED' | 'FAILED';
 
 /**
  * Result of transforming ONE file's text for a set of findings that all

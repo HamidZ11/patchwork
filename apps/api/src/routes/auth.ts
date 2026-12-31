@@ -1,11 +1,17 @@
 import type { FastifyInstance } from 'fastify';
 import type { Database } from '@patchwork/db';
-import type { GitHubClient } from '@patchwork/github';
+import type { GitHubAppAuth, GitHubClient } from '@patchwork/github';
 import { findOrCreateUserByGitHubProfile } from '../auth/users.js';
 import { createSession, deleteSession } from '../auth/sessions.js';
 import { clearCookie, getCookie, setCookie, type CookiePolicy } from '../plugins/cookies.js';
-import { generateAndSetState, validateAndConsumeState } from '../plugins/oauth-state.js';
+import { consumeInstallConfirmation } from '../plugins/install-confirmation.js';
+import {
+  generateAndSetState,
+  githubAuthorizeUrl,
+  validateAndConsumeState,
+} from '../plugins/oauth-state.js';
 import { requireAuth, SESSION_COOKIE_NAME } from '../plugins/session.js';
+import { completeInstallConfirmation, refreshInstallationsForUser } from './github.js';
 
 const OAUTH_STATE_COOKIE = 'gh_oauth_state';
 const SESSION_MAX_AGE_SECONDS = 30 * 24 * 60 * 60; // 30 days
@@ -13,6 +19,7 @@ const SESSION_MAX_AGE_SECONDS = 30 * 24 * 60 * 60; // 30 days
 export interface AuthRoutesDeps {
   db: Database;
   githubClient: GitHubClient;
+  githubAppAuth: GitHubAppAuth;
   githubClientId: string;
   githubClientSecret: string;
   cookiePolicy: CookiePolicy;
@@ -22,10 +29,7 @@ export interface AuthRoutesDeps {
 export function registerAuthRoutes(app: FastifyInstance, deps: AuthRoutesDeps): void {
   app.get('/auth/github/login', async (_request, reply) => {
     const state = generateAndSetState(reply, OAUTH_STATE_COOKIE, deps.cookiePolicy);
-    const authorizeUrl = new URL('https://github.com/login/oauth/authorize');
-    authorizeUrl.searchParams.set('client_id', deps.githubClientId);
-    authorizeUrl.searchParams.set('state', state);
-    return reply.redirect(authorizeUrl.toString());
+    return reply.redirect(githubAuthorizeUrl(deps.githubClientId, state));
   });
 
   app.get<{ Querystring: { code?: string; state?: string; error?: string } }>(
@@ -34,6 +38,23 @@ export function registerAuthRoutes(app: FastifyInstance, deps: AuthRoutesDeps): 
       const errorRedirect = (code: string) => reply.redirect(withError(deps.webAppUrl, code));
 
       if (request.query.error) return errorRedirect('oauth_denied');
+
+      // This URL is the App's one OAuth callback, so it is also where GitHub
+      // returns after the install flow asks the user to authorize again (see
+      // routes/github.ts). Which of the two this is, is decided by which
+      // issued `state` came back -- never by anything else in the request.
+      const confirmation = consumeInstallConfirmation(
+        request,
+        reply,
+        request.query.state,
+        deps.cookiePolicy,
+      );
+      if (confirmation.kind === 'confirmation') {
+        return completeInstallConfirmation(request, reply, deps, {
+          installationId: confirmation.installationId,
+          code: request.query.code,
+        });
+      }
 
       const stateValid = validateAndConsumeState(
         request,
@@ -51,10 +72,11 @@ export function registerAuthRoutes(app: FastifyInstance, deps: AuthRoutesDeps): 
           code: request.query.code,
         });
         const profile = await deps.githubClient.getAuthenticatedUser(userAccessToken);
+        const user = await findOrCreateUserByGitHubProfile(deps.db, profile);
+        await refreshInstallationsForUser(request, deps, { userAccessToken, userId: user.id });
         // The user access token is never persisted or logged -- it goes out
         // of scope here and is discarded.
 
-        const user = await findOrCreateUserByGitHubProfile(deps.db, profile);
         const { token } = await createSession(deps.db, user.id);
 
         setCookie(reply, SESSION_COOKIE_NAME, token, {

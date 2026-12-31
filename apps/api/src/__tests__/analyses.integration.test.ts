@@ -87,6 +87,7 @@ describe('repository analyses (real database)', () => {
       fullName: 'octocat/hello-world',
       isPrivate: false,
       defaultBranch: 'main',
+      userCanWrite: true,
       ...overrides,
     };
 
@@ -168,7 +169,7 @@ describe('repository analyses (real database)', () => {
     expect(body.snapshot.commitSha).toBe('a'.repeat(40));
     expect(body.snapshot.ref).toBe('main');
     expect(body.analysisRun.status).toBe('completed');
-    expect(body.analysisRun.analyzerVersion).toBe('v1');
+    expect(body.analysisRun.analyzerVersion).toBe('v2');
     expect(body.evidence?.installedSdks).toEqual([]); // no stripe dependency in the fixture
 
     const snapshots = await db.db
@@ -384,6 +385,7 @@ describe('repository analyses (real database)', () => {
       startedAt: expect.any(String),
       completedAt: expect.any(String),
       stripe: { resolvedVersion: null, declaredRange: '^17.0.0', workspacePath: '' },
+      evidenceUnreadable: false,
       latestImpactAssessments: [],
     });
 

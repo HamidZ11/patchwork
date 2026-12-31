@@ -89,7 +89,7 @@ export interface CaseOutcome {
   case: BenchmarkCase;
   actualStatus: ImpactStatus;
   bucket: OutcomeBucket;
-  /** Only meaningful for AFFECTED cases that specify expectedLocations. */
+  /** Null unless the case is labelled AFFECTED with a findingCount or findingLocations. */
   findingLocationsCorrect: boolean | null;
 }
 

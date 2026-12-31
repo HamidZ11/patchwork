@@ -1,5 +1,6 @@
-import { eq } from 'drizzle-orm';
+import { and, eq, inArray, notInArray } from 'drizzle-orm';
 import { schema, type Database } from '@patchwork/db';
+import { repositoryAccessibleTo } from './repository-access.js';
 import type { GitHubInstallationInfo, GitHubRepository } from '@patchwork/github';
 
 export interface StoredRepository {
@@ -12,11 +13,12 @@ export interface StoredRepository {
 }
 
 /**
- * Idempotently persists a validated installation and the repositories it
- * currently has access to, in one transaction. If the installation already
- * exists, its connected_by_user_id is deliberately NOT reassigned — "first
- * connector wins" (see packages/db/src/schema.ts and
- * docs/github-integration.md for why).
+ * Idempotently persists an installation, the repositories in it that GitHub
+ * lists for this user, and this user's access to exactly those, in one
+ * transaction. Access to repositories in this installation that GitHub no
+ * longer lists is removed. Nobody else's access is touched, so the order in
+ * which people connect does not matter; connected_by_user_id only records who
+ * was first.
  */
 export async function upsertInstallationAndRepositories(
   db: Database,
@@ -49,8 +51,10 @@ export async function upsertInstallationAndRepositories(
 
     if (!installationRow) throw new Error('failed to upsert installation');
 
+    const confirmedAt = new Date();
+    const repositoryIds: string[] = [];
     for (const repo of params.repositories) {
-      await tx
+      const [repositoryRow] = await tx
         .insert(schema.repositories)
         .values({
           githubRepositoryId: repo.id,
@@ -72,8 +76,40 @@ export async function upsertInstallationAndRepositories(
             defaultBranch: repo.defaultBranch,
             updatedAt: new Date(),
           },
+        })
+        .returning({ id: schema.repositories.id });
+      if (!repositoryRow) throw new Error('failed to upsert repository');
+      repositoryIds.push(repositoryRow.id);
+
+      await tx
+        .insert(schema.repositoryAccess)
+        .values({
+          userId: params.connectedByUserId,
+          repositoryId: repositoryRow.id,
+          confirmedAt,
+          canWrite: repo.userCanWrite,
+        })
+        .onConflictDoUpdate({
+          target: [schema.repositoryAccess.userId, schema.repositoryAccess.repositoryId],
+          set: { confirmedAt, canWrite: repo.userCanWrite },
         });
     }
+
+    await tx
+      .delete(schema.repositoryAccess)
+      .where(
+        and(
+          eq(schema.repositoryAccess.userId, params.connectedByUserId),
+          notInArray(schema.repositoryAccess.repositoryId, repositoryIds),
+          inArray(
+            schema.repositoryAccess.repositoryId,
+            tx
+              .select({ id: schema.repositories.id })
+              .from(schema.repositories)
+              .where(eq(schema.repositories.installationId, installationRow.id)),
+          ),
+        ),
+      );
   });
 }
 
@@ -91,9 +127,5 @@ export async function getRepositoriesForUser(
       defaultBranch: schema.repositories.defaultBranch,
     })
     .from(schema.repositories)
-    .innerJoin(
-      schema.githubInstallations,
-      eq(schema.repositories.installationId, schema.githubInstallations.id),
-    )
-    .where(eq(schema.githubInstallations.connectedByUserId, userId));
+    .where(repositoryAccessibleTo(db, userId));
 }

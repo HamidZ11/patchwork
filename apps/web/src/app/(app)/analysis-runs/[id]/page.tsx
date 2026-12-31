@@ -3,6 +3,7 @@ import Link from 'next/link';
 import { notFound, redirect } from 'next/navigation';
 import { ArrowLeft, ChevronRight, ExternalLink } from 'lucide-react';
 import { apiFetch } from '@/lib/api';
+import { ErrorBanner, WarningNotice, hasErrorMessage } from '@/components/error-banner';
 import { FormSubmitButton } from '@/components/form-submit-button';
 import {
   ExplainAssessment,
@@ -12,6 +13,7 @@ import {
   type FollowUpTurn,
   type SupportingFact,
 } from './explain-assessment';
+import { AccessUnconfirmed } from '@/components/access-unconfirmed';
 import { buttonVariantClassName } from '@/components/button-styles';
 import { AssessmentSelector, type AssessmentTab } from './assessment-selector';
 import { buildRepositoryIndex } from '../../repositories/repository-index';
@@ -119,6 +121,12 @@ interface VerificationRun {
   nodeVersionSource: string | null;
   packageManager: string | null;
   createdAt: string;
+  /** The run passed, but the record of what it verified cannot be read. It is
+   * then never shown as passed, and never publishable. */
+  recordUnreadable: boolean;
+  /** The code publishing this fix would be refused with, known from the saved
+   * fix alone. It stands on every visit, unlike the error in the URL. */
+  publishRefusal: string | null;
   steps: VerificationStep[];
 }
 
@@ -132,7 +140,9 @@ type PullRequestFailureCategory =
   | 'BRANCH_COLLISION'
   | 'PATCH_APPLICATION_FAILURE'
   | 'GITHUB_API_FAILURE'
-  | 'RATE_LIMITED';
+  | 'RATE_LIMITED'
+  | 'REQUESTER_NOT_PERMITTED'
+  | 'REQUESTER_ACCESS_UNCONFIRMED';
 
 interface PullRequestAttempt {
   id: string;
@@ -154,6 +164,8 @@ interface PatchAttempt {
   failureReason: string | null;
   changedFiles: string[];
   diff: string | null;
+  /** Null on a prepared fix when its saved results are missing or cannot be
+   * read. It is then never shown as validated, and never publishable. */
   postconditionResult: PostconditionCheck[] | null;
   createdAt: string;
   verificationRuns: VerificationRun[];
@@ -189,6 +201,11 @@ interface AnalysisRunDetail {
   repositoryFullName: string;
   commitSha: string;
   evidence: AnalysisRunEvidence | null;
+  /** The saved evidence could not be read, which is why it is null. */
+  evidenceUnreadable: boolean;
+  /** Whether GitHub says this viewer can write to the repository. Decides only
+   * what is offered: the API and the worker each check again. */
+  viewerCanWrite: boolean;
   assessments: AssessmentDetail[];
 }
 
@@ -210,16 +227,53 @@ const STATUS_LABEL: Record<AssessmentDetail['status'], string> = {
   NOT_AFFECTED: 'Not affected',
 };
 
+/**
+ * Where to go after an action that needs write access: back to the report,
+ * naming the reason if the API refused it because GitHub did not confirm that
+ * access, which can change between loading the page and pressing the button.
+ */
+function reportAfter(response: Response, analysisRunId: string): string {
+  const report = `/analysis-runs/${analysisRunId}`;
+  if (response.status === 403) return `${report}?error=write_access_required`;
+  if (response.status === 503) return `${report}?error=access_unconfirmed`;
+  return report;
+}
+
+/**
+ * The same after publishing, except that no refusal is ever silent: one the
+ * API names is explained, and any other still says that nothing was published.
+ * It goes back to the change it is about, so what the reader is told to press
+ * is on screen.
+ */
+async function reportAfterPublishing(
+  response: Response,
+  analysisRunId: string,
+  assessmentId: string,
+): Promise<string> {
+  let report = reportAfter(response, analysisRunId);
+  if (response.ok) return report;
+  if (response.status !== 403 && response.status !== 503) {
+    const body: unknown = await response.json().catch(() => null);
+    const code = body && typeof body === 'object' && 'code' in body ? body.code : null;
+    report += `?error=${hasErrorMessage(code) ? code : 'publish_refused'}`;
+  }
+  return `${report}&change=${encodeURIComponent(assessmentId)}`;
+}
+
 async function prepareFix(assessmentId: string, analysisRunId: string) {
   'use server';
-  await apiFetch(`/impact-assessments/${assessmentId}/patch-attempts`, { method: 'POST' });
-  redirect(`/analysis-runs/${analysisRunId}`);
+  const response = await apiFetch(`/impact-assessments/${assessmentId}/patch-attempts`, {
+    method: 'POST',
+  });
+  redirect(reportAfter(response, analysisRunId));
 }
 
 async function verifyInSandbox(patchAttemptId: string, analysisRunId: string) {
   'use server';
-  await apiFetch(`/patch-attempts/${patchAttemptId}/verification-runs`, { method: 'POST' });
-  redirect(`/analysis-runs/${analysisRunId}`);
+  const response = await apiFetch(`/patch-attempts/${patchAttemptId}/verification-runs`, {
+    method: 'POST',
+  });
+  redirect(reportAfter(response, analysisRunId));
 }
 
 /**
@@ -291,10 +345,16 @@ const FOLLOW_UP_SUGGESTIONS: Record<'AFFECTED' | 'UNCERTAIN', string[]> = {
   ],
 };
 
-async function createPullRequest(verificationRunId: string, analysisRunId: string) {
+async function createPullRequest(
+  verificationRunId: string,
+  analysisRunId: string,
+  assessmentId: string,
+) {
   'use server';
-  await apiFetch(`/verification-runs/${verificationRunId}/pull-requests`, { method: 'POST' });
-  redirect(`/analysis-runs/${analysisRunId}`);
+  const response = await apiFetch(`/verification-runs/${verificationRunId}/pull-requests`, {
+    method: 'POST',
+  });
+  redirect(await reportAfterPublishing(response, analysisRunId, assessmentId));
 }
 
 function ExternalLinkIcon() {
@@ -698,7 +758,28 @@ const RETRYABLE_VERIFICATION_STATUSES = new Set<VerificationRunStatus>([
   'INFRA_ERROR',
 ]);
 
+/** Whether this run still proves something about the fix. The only test of
+ * "passed" on this page: a passed run whose record cannot be read is not. */
+function provesFix(run: VerificationRun | undefined): boolean {
+  return run?.status === 'PASSED' && !run.recordUnreadable;
+}
+
+/** A prepared fix whose check results are missing or cannot be read. The API
+ * and the worker both refuse to publish one. */
+function lostCheckResults(attempt: PatchAttempt | undefined): boolean {
+  return attempt?.status === 'GENERATED' && !attempt.postconditionResult?.length;
+}
+
+function verificationStatusStyle(run: VerificationRun): { dot: string; text: string } {
+  return VERIFICATION_STATUS_STYLE[run.recordUnreadable ? 'INFRA_ERROR' : run.status];
+}
+
+function needsAnotherRun(run: VerificationRun): boolean {
+  return run.recordUnreadable || RETRYABLE_VERIFICATION_STATUSES.has(run.status);
+}
+
 function verificationStatusLabel(run: VerificationRun): string {
+  if (run.recordUnreadable) return 'Verification record cannot be read';
   switch (run.status) {
     case 'PENDING':
       return 'Queued for runtime verification';
@@ -738,9 +819,14 @@ function pullRequestStatusLabel(attempt: PullRequestAttempt): string {
     case 'OPENED':
       return `Pull request #${attempt.githubPrNumber} opened`;
     case 'REFUSED':
-      return attempt.failureCategory === 'STALE_BASE'
-        ? 'Repository has changed since this fix was verified'
-        : 'Publishing not supported for this patch attempt';
+      switch (attempt.failureCategory) {
+        case 'STALE_BASE':
+          return 'Repository has changed since this fix was verified';
+        case 'REQUESTER_NOT_PERMITTED':
+          return 'The person who asked does not have write access';
+        default:
+          return 'Publishing not supported for this patch attempt';
+      }
     case 'FAILED':
       switch (attempt.failureCategory) {
         case 'GITHUB_PERMISSION_FAILURE':
@@ -751,6 +837,8 @@ function pullRequestStatusLabel(attempt: PullRequestAttempt): string {
           return 'A branch with this name already exists';
         case 'PATCH_APPLICATION_FAILURE':
           return 'The candidate patch could not be applied to the current branch';
+        case 'REQUESTER_ACCESS_UNCONFIRMED':
+          return 'GitHub could not confirm write access';
         case 'RATE_LIMITED':
           return 'GitHub rate limit reached while publishing';
         default:
@@ -758,6 +846,86 @@ function pullRequestStatusLabel(attempt: PullRequestAttempt): string {
       }
   }
 }
+
+/**
+ * What to do about a publish that stopped, shown under its reason. Null when
+ * the worker's reason already says it (see reVerifyEligibility in apps/worker).
+ */
+function publishNextStep(attempt: PullRequestAttempt): string | null {
+  if (attempt.status !== 'REFUSED' && attempt.status !== 'FAILED') return null;
+  switch (attempt.failureCategory) {
+    case 'POLICY_REFUSAL':
+    case 'REQUESTER_ACCESS_UNCONFIRMED':
+      return null;
+    case 'STALE_BASE':
+      return 'Open the repository and analyse it again, then prepare a fix from its current code.';
+    case 'REQUESTER_NOT_PERMITTED':
+      return 'Someone with write access to the repository on GitHub can create the pull request.';
+    case 'GITHUB_PERMISSION_FAILURE':
+      return 'Check that the Patchwork GitHub App can still access this repository in your GitHub settings, then create the pull request again.';
+    case 'GITHUB_RULESET_FAILURE':
+      return 'Ask a repository admin to change the rules so Patchwork can create patchwork/ branches and pull requests, then create the pull request again.';
+    case 'BRANCH_COLLISION':
+      return 'Prepare the fix again to get a new branch name, then verify it.';
+    case 'PATCH_APPLICATION_FAILURE':
+      return 'Prepare the fix again, then verify it.';
+    case 'RATE_LIMITED':
+      return 'Wait a few minutes, then create the pull request again.';
+    default:
+      return 'Create the pull request again. If it keeps failing, make the change by hand using the diff in the candidate patch.';
+  }
+}
+
+/**
+ * Whether the last publish of this fix stopped and still stands in the way.
+ * Verifying it again clears that, except when the repository has moved on:
+ * the fix is then out of date however often it is verified.
+ */
+function publishStopped(attempt: PatchAttempt): boolean {
+  const publish = attempt.pullRequestAttempts[0];
+  if (publish?.status !== 'REFUSED' && publish?.status !== 'FAILED') return false;
+  const verification = attempt.verificationRuns[0];
+  return (
+    publish.failureCategory === 'STALE_BASE' ||
+    !verification ||
+    new Date(publish.createdAt) >= new Date(verification.createdAt)
+  );
+}
+
+/** What to do about a verified fix that publishing would refuse as it is. */
+function blockedPublish(
+  code: string,
+  viewerCanWrite: boolean,
+): { text: string; stage: string; link: string } {
+  switch (code) {
+    case 'fix_changed_since_verified':
+      return {
+        text: viewerCanWrite
+          ? 'This fix is not the one that was verified. Verify it again before publishing.'
+          : 'This fix is not the one that was verified. Someone with write access can verify it again.',
+        stage: '06',
+        link: viewerCanWrite ? 'Go to verification' : 'See verification',
+      };
+    case 'forbidden_file':
+      return {
+        text: 'This fix changes a package or workflow file, which Patchwork never publishes automatically. Make the change by hand, using the diff.',
+        stage: '05',
+        link: 'See the diff',
+      };
+    default:
+      return {
+        text: viewerCanWrite
+          ? 'Patchwork cannot publish this fix as it is. Prepare it again.'
+          : 'Patchwork cannot publish this fix as it is. Someone with write access can prepare it again.',
+        stage: '05',
+        link: viewerCanWrite ? 'Go to the fix' : 'See the fix',
+      };
+  }
+}
+
+/** The page reads the code of the refusal from the URL and shows it on top. */
+const REFUSED_JUST_NOW =
+  'The last attempt to publish this fix did not go through. The reason is at the top of this report.';
 
 type StageTone = 'neutral' | 'pending' | 'success' | 'failure';
 
@@ -832,6 +1000,16 @@ function Blocked({ reason }: { reason: string }) {
   return <span className="text-xs text-fg-tertiary">{reason}</span>;
 }
 
+/** Shown to a read-only viewer where a writer gets a button, so the control's
+ * absence is explained rather than silent. */
+function NeedsWriteAccess({ action }: { action: string }) {
+  return (
+    <span className="text-xs leading-5 text-fg-tertiary">
+      {action} needs write access to this repository on GitHub. You have read access.
+    </span>
+  );
+}
+
 /** Each stage's dot tone mirrors that stage's own real status -- the same
  * emerald/rose/slate/zinc roles already used everywhere else (Section 11),
  * just surfaced one level higher so the whole pipeline's health reads at a
@@ -839,6 +1017,7 @@ function Blocked({ reason }: { reason: string }) {
  * it's a policy decision, not a broken attempt (Section 25). */
 function fixStageTone(attempt: PatchAttempt | undefined): StageTone {
   if (!attempt) return 'neutral';
+  if (lostCheckResults(attempt)) return 'failure';
   if (attempt.status === 'GENERATED') return 'success';
   if (attempt.status === 'FAILED') return 'failure';
   return 'neutral';
@@ -847,8 +1026,8 @@ function fixStageTone(attempt: PatchAttempt | undefined): StageTone {
 function verificationStageTone(run: VerificationRun | undefined): StageTone {
   if (!run) return 'neutral';
   if (ACTIVE_VERIFICATION_STATUSES.has(run.status)) return 'pending';
-  if (run.status === 'PASSED') return 'success';
-  if (RETRYABLE_VERIFICATION_STATUSES.has(run.status)) return 'failure';
+  if (provesFix(run)) return 'success';
+  if (needsAnotherRun(run)) return 'failure';
   return 'neutral';
 }
 
@@ -946,13 +1125,21 @@ function ExistingAssessmentPullRequest({ attempt }: { attempt: PullRequestAttemp
 }
 
 function PullRequestSection({
+  assessmentId,
   analysisRunId,
+  viewerCanWrite,
   latestVerificationRun,
+  fixChecksLost,
   pullRequestAttempts,
   publishedForAssessment,
+  openRepositoryLink,
 }: {
+  assessmentId: string;
   analysisRunId: string;
+  viewerCanWrite: boolean;
   latestVerificationRun: VerificationRun | undefined;
+  /** See lostCheckResults: no verification can make this fix publishable. */
+  fixChecksLost: boolean;
   pullRequestAttempts: PullRequestAttempt[];
   /**
    * An OPENED pull request belonging to a different patch attempt of the same
@@ -961,9 +1148,13 @@ function PullRequestSection({
    * button would promise an action the server would reject.
    */
   publishedForAssessment: PullRequestAttempt | undefined;
+  /** Where the repository can be analysed again. */
+  openRepositoryLink: React.ReactNode;
 }) {
   const passedVerificationRunId =
-    latestVerificationRun?.status === 'PASSED' ? latestVerificationRun.id : null;
+    !fixChecksLost && latestVerificationRun && provesFix(latestVerificationRun)
+      ? latestVerificationRun.id
+      : null;
   const [latest, ...earlier] = pullRequestAttempts;
 
   // A workflow prerequisite, not an error: publishing is gated on a passed
@@ -972,7 +1163,15 @@ function PullRequestSection({
   // exists for the assessment -- an unmet prerequisite for an action that is
   // no longer on offer is noise, and the block below is the real answer.
   if (!latest && !passedVerificationRunId && !publishedForAssessment) {
-    return <Blocked reason="Requires a passed runtime verification before publishing." />;
+    return (
+      <Blocked
+        reason={
+          fixChecksLost
+            ? 'Requires a fix with readable check results before publishing.'
+            : 'Requires a passed runtime verification before publishing.'
+        }
+      />
+    );
   }
 
   const isActive = latest !== undefined && ACTIVE_PULL_REQUEST_STATUSES.has(latest.status);
@@ -981,6 +1180,8 @@ function PullRequestSection({
     passedVerificationRunId !== null &&
     (!latest || (!isActive && latest.status !== 'OPENED'));
   const isOpened = latest?.status === 'OPENED';
+  // None once the change is published: the pull request above is the answer.
+  const nextStep = latest && !publishedForAssessment ? publishNextStep(latest) : null;
   const buttonVariant = !latest ? 'primary' : latest.status === 'REFUSED' ? 'quiet' : 'primary';
 
   return (
@@ -999,8 +1200,18 @@ function PullRequestSection({
         ) : (
           <div className="flex items-center gap-2">
             <span className="text-xs text-fg-tertiary">Not yet published</span>
-            {passedVerificationRunId && (
-              <form action={createPullRequest.bind(null, passedVerificationRunId, analysisRunId)}>
+            {passedVerificationRunId && !viewerCanWrite && (
+              <NeedsWriteAccess action="Creating a pull request" />
+            )}
+            {passedVerificationRunId && viewerCanWrite && (
+              <form
+                action={createPullRequest.bind(
+                  null,
+                  passedVerificationRunId,
+                  analysisRunId,
+                  assessmentId,
+                )}
+              >
                 <FormSubmitButton
                   label="Create pull request"
                   pendingLabel="Publishing…"
@@ -1024,8 +1235,16 @@ function PullRequestSection({
                 {pullRequestStatusLabel(latest)}
               </span>
             </span>
-            {canCreate && passedVerificationRunId && (
-              <form action={createPullRequest.bind(null, passedVerificationRunId, analysisRunId)}>
+            {canCreate && !viewerCanWrite && <NeedsWriteAccess action="Creating a pull request" />}
+            {canCreate && passedVerificationRunId && viewerCanWrite && (
+              <form
+                action={createPullRequest.bind(
+                  null,
+                  passedVerificationRunId,
+                  analysisRunId,
+                  assessmentId,
+                )}
+              >
                 <FormSubmitButton
                   label="Create pull request"
                   pendingLabel="Publishing…"
@@ -1055,6 +1274,8 @@ function PullRequestSection({
               {latest.failureReason}
             </p>
           )}
+          {nextStep && <p className="text-xs leading-5 text-fg">{nextStep}</p>}
+          {nextStep && latest.failureCategory === 'STALE_BASE' && openRepositoryLink}
 
           {isOpened && (
             <div className="flex min-w-0 flex-col gap-3">
@@ -1255,32 +1476,41 @@ function EnvironmentDetail({ run, commitSha }: { run: VerificationRun; commitSha
 function VerificationSection({
   patchAttemptId,
   analysisRunId,
+  viewerCanWrite,
   commitSha,
   verificationRuns,
 }: {
   patchAttemptId: string;
   analysisRunId: string;
+  viewerCanWrite: boolean;
   commitSha: string;
   verificationRuns: VerificationRun[];
 }) {
   const [latest, ...earlier] = verificationRuns;
   const isActive = latest !== undefined && ACTIVE_VERIFICATION_STATUSES.has(latest.status);
-  const displaySteps = latest && latest.steps.length > 0 ? withNotRunSteps(latest.steps) : [];
-  const buttonVariant =
-    !latest || RETRYABLE_VERIFICATION_STATUSES.has(latest.status) ? 'primary' : 'quiet';
+  // Without a readable record there is nothing to tie these steps to this fix.
+  const displaySteps =
+    latest && latest.steps.length > 0 && !latest.recordUnreadable
+      ? withNotRunSteps(latest.steps)
+      : [];
+  const buttonVariant = !latest || needsAnotherRun(latest) ? 'primary' : 'quiet';
 
   return (
     <div className="flex flex-col gap-2">
       {!latest ? (
         <div className="flex items-center gap-2">
           <span className="text-xs text-fg-tertiary">Not yet verified</span>
-          <form action={verifyInSandbox.bind(null, patchAttemptId, analysisRunId)}>
-            <FormSubmitButton
-              label="Verify in sandbox"
-              pendingLabel="Starting verification…"
-              variant={buttonVariant}
-            />
-          </form>
+          {viewerCanWrite ? (
+            <form action={verifyInSandbox.bind(null, patchAttemptId, analysisRunId)}>
+              <FormSubmitButton
+                label="Verify in sandbox"
+                pendingLabel="Starting verification…"
+                variant={buttonVariant}
+              />
+            </form>
+          ) : (
+            <NeedsWriteAccess action="Verifying a fix" />
+          )}
         </div>
       ) : (
         <>
@@ -1288,16 +1518,15 @@ function VerificationSection({
             <div className="flex min-w-0 flex-wrap items-center gap-x-3 gap-y-2">
               <span className="inline-flex min-w-0 items-center gap-2">
                 <span
-                  className={`h-1.5 w-1.5 shrink-0 rounded-full ${VERIFICATION_STATUS_STYLE[latest.status].dot}`}
+                  className={`h-1.5 w-1.5 shrink-0 rounded-full ${verificationStatusStyle(latest).dot}`}
                   aria-hidden="true"
                 />
-                <span
-                  className={`text-sm font-semibold ${VERIFICATION_STATUS_STYLE[latest.status].text}`}
-                >
+                <span className={`text-sm font-semibold ${verificationStatusStyle(latest).text}`}>
                   {verificationStatusLabel(latest)}
                 </span>
               </span>
-              {!isActive && (
+              {!isActive && !viewerCanWrite && <NeedsWriteAccess action="Verifying a fix" />}
+              {!isActive && viewerCanWrite && (
                 <form action={verifyInSandbox.bind(null, patchAttemptId, analysisRunId)}>
                   <FormSubmitButton
                     label="Verify again"
@@ -1314,6 +1543,12 @@ function VerificationSection({
             {latest.sandboxProvider && (
               <span className="text-xs text-fg-tertiary">
                 Ran the repository in an isolated sandbox.
+              </span>
+            )}
+            {latest.recordUnreadable && (
+              <span className="text-xs text-fg-tertiary">
+                Patchwork cannot confirm what this run checked, so it does not count. Verify the fix
+                again before publishing.
               </span>
             )}
             {/* INFRA_ERROR is a Patchwork-side failure, not a verdict about the
@@ -1359,10 +1594,10 @@ function VerificationSection({
             {earlier.map((run) => (
               <div key={run.id} className="flex items-center gap-2 text-xs">
                 <span
-                  className={`h-1.5 w-1.5 shrink-0 rounded-full ${VERIFICATION_STATUS_STYLE[run.status].dot}`}
+                  className={`h-1.5 w-1.5 shrink-0 rounded-full ${verificationStatusStyle(run).dot}`}
                   aria-hidden="true"
                 />
-                <span className={VERIFICATION_STATUS_STYLE[run.status].text}>
+                <span className={verificationStatusStyle(run).text}>
                   {verificationStatusLabel(run)}
                 </span>
                 <span className="text-fg-tertiary">{new Date(run.createdAt).toLocaleString()}</span>
@@ -1378,11 +1613,13 @@ function VerificationSection({
 function FixStageContent({
   assessment,
   analysisRunId,
+  viewerCanWrite,
   latestAttempt,
   actionInOpening,
 }: {
   assessment: AssessmentDetail;
   analysisRunId: string;
+  viewerCanWrite: boolean;
   latestAttempt: PatchAttempt | undefined;
   /** True when the opening already renders the prepare-fix control, so this
    * stage shows only patch state/evidence. Prevents the same primary action
@@ -1390,7 +1627,7 @@ function FixStageContent({
   actionInOpening: boolean;
 }) {
   const buttonVariant =
-    !latestAttempt || latestAttempt.status === 'REFUSED' || latestAttempt.status === 'FAILED'
+    !latestAttempt || latestAttempt.status !== 'GENERATED' || lostCheckResults(latestAttempt)
       ? 'primary'
       : 'quiet';
 
@@ -1400,6 +1637,7 @@ function FixStageContent({
         <PrepareFixForm
           assessmentId={assessment.id}
           analysisRunId={analysisRunId}
+          viewerCanWrite={viewerCanWrite}
           label={latestAttempt ? 'Prepare fix again' : 'Prepare fix'}
           variant={buttonVariant}
         />
@@ -1606,8 +1844,7 @@ function MigrationRequirement({ text }: { text: string }) {
  * what was produced -> what it changes -> what was proved about it.
  *
  * Each part is rendered only from real persisted data, and an absent part
- * says so rather than rendering nothing: some real GENERATED attempts carry
- * no diff and no postconditions at all, and silence there would read as
+ * says so rather than rendering nothing: silence there would read as
  * "nothing to see" instead of "not recorded".
  */
 function PatchAttemptArtifact({ attempt }: { attempt: PatchAttempt }) {
@@ -1637,7 +1874,8 @@ function PatchAttemptArtifact({ attempt }: { attempt: PatchAttempt }) {
         <StaticValidation checks={checks} />
       ) : (
         <span className="text-xs text-fg-tertiary">
-          No static validation recorded for this patch attempt.
+          The saved check results for this fix are missing or cannot be read, so it cannot be
+          published.
         </span>
       )}
     </div>
@@ -1788,14 +2026,17 @@ function showPrepareFixInOpening(
 function PrepareFixForm({
   assessmentId,
   analysisRunId,
+  viewerCanWrite,
   label,
   variant,
 }: {
   assessmentId: string;
   analysisRunId: string;
+  viewerCanWrite: boolean;
   label: string;
   variant: 'primary' | 'secondary' | 'quiet';
 }) {
+  if (!viewerCanWrite) return <NeedsWriteAccess action="Preparing a fix" />;
   return (
     <form action={prepareFix.bind(null, assessmentId, analysisRunId)}>
       <FormSubmitButton label={label} pendingLabel="Preparing…" variant={variant} />
@@ -1856,9 +2097,11 @@ function supportingFacts(
       label:
         verification === undefined
           ? 'Verification not run'
-          : verification.status === 'PASSED'
-            ? 'Verification passed'
-            : `Verification ${verification.status.toLowerCase().replace(/_/g, ' ')}`,
+          : verification.recordUnreadable
+            ? 'Verification cannot be read'
+            : verification.status === 'PASSED'
+              ? 'Verification passed'
+              : `Verification ${verification.status.toLowerCase().replace(/_/g, ' ')}`,
     });
   }
 
@@ -1880,18 +2123,24 @@ function supportingFacts(
 function AssessmentOpening({
   assessment,
   analysisRunId,
+  viewerCanWrite,
   latestAttempt,
   publishedPullRequest,
   evidence,
+  evidenceUnreadable,
+  publishError,
   summary,
 }: {
   assessment: AssessmentDetail;
   analysisRunId: string;
+  viewerCanWrite: boolean;
   latestAttempt: PatchAttempt | undefined;
   publishedPullRequest: PullRequestAttempt | undefined;
   /** Run-level SDK evidence: the resolved Stripe version in the header's
    * relevance line, and a supporting fact beside the AI explanation. */
   evidence: AnalysisRunEvidence | null;
+  evidenceUnreadable: boolean;
+  publishError: string | undefined;
   summary: AssessmentSummary;
 }) {
   const style = STATUS_STYLE[assessment.status];
@@ -1993,8 +2242,10 @@ function AssessmentOpening({
       <NextAction
         assessment={assessment}
         analysisRunId={analysisRunId}
+        viewerCanWrite={viewerCanWrite}
         latestAttempt={latestAttempt}
         publishedPullRequest={publishedPullRequest}
+        publishError={publishError}
       />
 
       {/* The AI action sits under the deterministic next action and before
@@ -2002,8 +2253,9 @@ function AssessmentOpening({
           verdict, subordinate enough that the proof and the action are read
           first. Offered only for the two verdicts where the copy earns its
           cost: a proven NOT_AFFECTED is already fully explained above, and
-          the API refuses to generate one regardless. */}
-      {(assessment.status === 'AFFECTED' || assessment.status === 'UNCERTAIN') && (
+          the API refuses to generate one regardless. Nor offered when the
+          evidence it would explain cannot be read. */}
+      {!evidenceUnreadable && assessment.status !== 'NOT_AFFECTED' && (
         <ExplainAssessment
           action={explainAssessment.bind(null, assessment.id)}
           ask={askFollowUp.bind(null, assessment.id)}
@@ -2054,13 +2306,18 @@ function StageLink({
 function NextAction({
   assessment,
   analysisRunId,
+  viewerCanWrite,
   latestAttempt,
   publishedPullRequest,
+  publishError,
 }: {
   assessment: AssessmentDetail;
   analysisRunId: string;
+  viewerCanWrite: boolean;
   latestAttempt: PatchAttempt | undefined;
   publishedPullRequest: PullRequestAttempt | undefined;
+  /** Set when publishing this change was refused just now. */
+  publishError: string | undefined;
 }) {
   if (assessment.status === 'NOT_AFFECTED') return null;
 
@@ -2076,10 +2333,14 @@ function NextAction({
       'Patchwork cannot decide this change from the evidence it has. Check the unresolved evidence by hand.';
     actions = <StageLink stage="02">Review the evidence</StageLink>;
   } else if (openedPullRequest) {
+    // Refused because of this pull request, it may be closed, merged or out of
+    // reach. An earlier fix's one is still the thing to review.
     text =
-      openedPullRequest.githubPrNumber === null
-        ? 'A pull request with the fix is open for review. Patchwork does not merge it.'
-        : `Pull request #${openedPullRequest.githubPrNumber} with the fix is open for review. Patchwork does not merge it.`;
+      publishError && publishError !== 'already_published'
+        ? REFUSED_JUST_NOW
+        : openedPullRequest.githubPrNumber === null
+          ? 'A pull request with the fix is open for review. Patchwork does not merge it.'
+          : `Pull request #${openedPullRequest.githubPrNumber} with the fix is open for review. Patchwork does not merge it.`;
     actions = (
       <>
         {openedPullRequest.githubPrUrl && (
@@ -2097,18 +2358,58 @@ function NextAction({
       </>
     );
   } else if (latestAttempt?.status === 'GENERATED') {
-    if (verification?.status === 'PASSED') {
-      text = 'The fix passed runtime verification and is ready to publish as a pull request.';
+    if (lostCheckResults(latestAttempt)) {
+      text = viewerCanWrite
+        ? 'The saved check results for this fix cannot be read. Prepare the fix again before publishing.'
+        : 'The saved check results for this fix cannot be read. Someone with write access can prepare it again.';
+      actions = (
+        <StageLink stage="05" variant="primary">
+          {viewerCanWrite ? 'Go to the fix' : 'See the fix'}
+        </StageLink>
+      );
+    } else if (verification?.recordUnreadable) {
+      text = viewerCanWrite
+        ? 'The saved verification record cannot be read. Verify the fix again before publishing.'
+        : 'The saved verification record cannot be read. Someone with write access can verify the fix again.';
+      actions = (
+        <StageLink stage="06" variant="primary">
+          {viewerCanWrite ? 'Go to verification' : 'See verification'}
+        </StageLink>
+      );
+    } else if (provesFix(verification) && verification?.publishRefusal) {
+      const blocked = blockedPublish(verification.publishRefusal, viewerCanWrite);
+      text = blocked.text;
+      actions = (
+        <StageLink stage={blocked.stage} variant="primary">
+          {blocked.link}
+        </StageLink>
+      );
+    } else if (provesFix(verification) && publishError) {
+      text = REFUSED_JUST_NOW;
+      actions = <StageLink stage="07">Go to pull request</StageLink>;
+    } else if (provesFix(verification) && publishStopped(latestAttempt)) {
+      text = 'The last attempt to publish this fix did not go through.';
       actions = (
         <StageLink stage="07" variant="primary">
-          Review and publish
+          See why
+        </StageLink>
+      );
+    } else if (provesFix(verification)) {
+      text = viewerCanWrite
+        ? 'The fix passed runtime verification and is ready to publish as a pull request.'
+        : 'The fix passed runtime verification. Someone with write access can publish it as a pull request.';
+      actions = (
+        <StageLink stage={viewerCanWrite ? '07' : '05'} variant="primary">
+          {viewerCanWrite ? 'Review and publish' : 'Review patch'}
         </StageLink>
       );
     } else if (verification && ACTIVE_VERIFICATION_STATUSES.has(verification.status)) {
       text = 'A fix is prepared and its verification is running.';
       actions = <StageLink stage="06">Follow verification</StageLink>;
     } else {
-      text = 'A fix is prepared. Review it, then verify it in a sandbox before publishing.';
+      text = viewerCanWrite
+        ? 'A fix is prepared. Review it, then verify it in a sandbox before publishing.'
+        : 'A fix is prepared. You can review it. Someone with write access can verify and publish it.';
       actions = (
         <StageLink stage="05" variant="primary">
           Review patch
@@ -2124,6 +2425,7 @@ function NextAction({
       <PrepareFixForm
         assessmentId={assessment.id}
         analysisRunId={analysisRunId}
+        viewerCanWrite={viewerCanWrite}
         label="Prepare fix"
         variant="primary"
       />
@@ -2230,16 +2532,24 @@ function selectAssessmentPublishedPullRequest(
 function AssessmentReport({
   assessment,
   analysisRunId,
+  viewerCanWrite,
   commitSha,
   evidence,
+  evidenceUnreadable,
+  openRepositoryLink,
+  publishError,
 }: {
   assessment: AssessmentDetail;
   analysisRunId: string;
+  viewerCanWrite: boolean;
   commitSha: string;
+  openRepositoryLink: React.ReactNode;
   /** Run-level applicability evidence (installed SDKs, account API version).
    * Applicability is decided from run-level facts plus this assessment's own
    * coverage, so Stage 02 needs both. */
   evidence: AnalysisRunEvidence | null;
+  evidenceUnreadable: boolean;
+  publishError: string | undefined;
 }) {
   const latestAttempt = selectCurrentPatchAttempt(assessment);
   const publishedForAssessment = selectAssessmentPublishedPullRequest(assessment, latestAttempt);
@@ -2255,9 +2565,12 @@ function AssessmentReport({
         <AssessmentOpening
           assessment={assessment}
           analysisRunId={analysisRunId}
+          viewerCanWrite={viewerCanWrite}
           latestAttempt={latestAttempt}
           publishedPullRequest={publishedForAssessment}
           evidence={evidence}
+          evidenceUnreadable={evidenceUnreadable}
+          publishError={publishError}
           summary={summary}
         />
       </div>
@@ -2327,6 +2640,7 @@ function AssessmentReport({
               <FixStageContent
                 assessment={assessment}
                 analysisRunId={analysisRunId}
+                viewerCanWrite={viewerCanWrite}
                 latestAttempt={latestAttempt}
                 actionInOpening={showPrepareFixInOpening(assessment, latestAttempt)}
               />
@@ -2342,6 +2656,7 @@ function AssessmentReport({
                 <VerificationSection
                   patchAttemptId={latestAttempt.id}
                   analysisRunId={analysisRunId}
+                  viewerCanWrite={viewerCanWrite}
                   commitSha={commitSha}
                   verificationRuns={latestAttempt.verificationRuns}
                 />
@@ -2361,10 +2676,14 @@ function AssessmentReport({
             >
               {isGenerated && latestAttempt ? (
                 <PullRequestSection
+                  assessmentId={assessment.id}
                   analysisRunId={analysisRunId}
+                  viewerCanWrite={viewerCanWrite}
                   latestVerificationRun={latestAttempt.verificationRuns[0]}
+                  fixChecksLost={lostCheckResults(latestAttempt)}
                   pullRequestAttempts={latestAttempt.pullRequestAttempts}
                   publishedForAssessment={publishedForAssessment}
+                  openRepositoryLink={openRepositoryLink}
                 />
               ) : (
                 <Blocked reason="Requires a candidate fix" />
@@ -2560,14 +2879,23 @@ function defaultSelectedAssessment(assessments: AssessmentDetail[]): AssessmentD
   return assessments[0];
 }
 
-export default async function AnalysisRunPage({ params }: { params: Promise<{ id: string }> }) {
+export default async function AnalysisRunPage({
+  params,
+  searchParams,
+}: {
+  params: Promise<{ id: string }>;
+  /** `change` is the assessment to open on, when an action was about one. */
+  searchParams: Promise<{ error?: string; change?: string }>;
+}) {
   const { id } = await params;
+  const { error, change } = await searchParams;
 
   const [runResponse, repositoriesResponse] = await Promise.all([
     apiFetch(`/analysis-runs/${id}`),
     apiFetch('/repositories'),
   ]);
   if (runResponse.status === 404) notFound();
+  if (runResponse.status === 503) return <AccessUnconfirmed />;
   if (!runResponse.ok) {
     throw new Error(`Failed to load analysis run (${runResponse.status})`);
   }
@@ -2595,7 +2923,17 @@ export default async function AnalysisRunPage({ params }: { params: Promise<{ id
     (a, b) =>
       STATUS_ORDER[a.status] - STATUS_ORDER[b.status] || labelOrder(a).localeCompare(labelOrder(b)),
   );
+  const shows = (status: AssessmentDetail['status']) =>
+    assessments.some((assessment) => assessment.status === status);
   const installedSdks = analysisRun.evidence?.installedSdks ?? [];
+  const repositoryHref = repository
+    ? `/repositories/${encodeURIComponent(repository.id)}`
+    : '/repositories';
+  const openRepositoryLink = (
+    <Link href={repositoryHref} className={`${buttonVariantClassName.secondary} w-fit`}>
+      {repository ? 'Open the repository' : 'Open your repositories'}
+    </Link>
+  );
 
   // Each report is rendered here, on the server, and handed to the client
   // selector as an already-built element. Every `'use server'` action inside
@@ -2614,18 +2952,25 @@ export default async function AnalysisRunPage({ params }: { params: Promise<{ id
       <AssessmentReport
         assessment={assessment}
         analysisRunId={analysisRun.id}
+        viewerCanWrite={analysisRun.viewerCanWrite}
         commitSha={analysisRun.commitSha}
         evidence={analysisRun.evidence}
+        evidenceUnreadable={analysisRun.evidenceUnreadable}
+        openRepositoryLink={openRepositoryLink}
+        publishError={assessment.id === change ? error : undefined}
       />
     ),
   }));
-  const defaultSelectedId = defaultSelectedAssessment(assessments)?.id ?? '';
+  const defaultSelectedId =
+    assessments.find((assessment) => assessment.id === change)?.id ??
+    defaultSelectedAssessment(assessments)?.id ??
+    '';
   const snapshot = <RunSnapshot analysisRun={analysisRun} installedSdks={installedSdks} />;
 
   return (
     <main className={PAGE_MAIN}>
       <Link
-        href={repository ? `/repositories/${encodeURIComponent(repository.id)}` : '/repositories'}
+        href={repositoryHref}
         className={`group max-w-full pl-2.5 ${buttonVariantClassName.primary}`}
       >
         <ArrowLeft
@@ -2643,6 +2988,25 @@ export default async function AnalysisRunPage({ params }: { params: Promise<{ id
           <span className="font-mono text-xs">{analysisRun.commitSha.slice(0, 7)}</span>
         </p>
       </header>
+
+      {error && (
+        <div className="mt-6">
+          <ErrorBanner code={error} />
+        </div>
+      )}
+
+      {analysisRun.evidenceUnreadable && (
+        <div className="mt-6 flex flex-col items-start gap-3">
+          <WarningNotice>
+            The saved Stripe details for this analysis cannot be read.
+            {shows('UNCERTAIN') && ' “Not affected” results now show as Uncertain.'}
+            {shows('AFFECTED') &&
+              ' “Affected” results were saved earlier and cannot be rechecked.'}{' '}
+            Open the repository to analyse it again.
+          </WarningNotice>
+          {openRepositoryLink}
+        </div>
+      )}
 
       <div className="mt-10">
         {assessments.length === 0 ? (

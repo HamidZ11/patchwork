@@ -35,12 +35,8 @@ in the database.
   flow exists yet, so this just prevents deleting a user who still owns an
   installation rather than encoding a real policy).
 
-  `connected_by_user_id` records _who connected it_, not full ownership: if
-  a different Patchwork user's callback later targets the same
-  `github_installation_id`, ownership is **not reassigned**
-  ("first connector wins" — see
-  [docs/github-integration.md](github-integration.md)). There is no
-  multi-user/team access model yet; this is an intentional limitation.
+  `connected_by_user_id` records _who connected it first_, as history only.
+  It grants nothing: access is per person, in `repository_access`.
 
   **`is_active` was deliberately not implemented**, despite being a
   reasonable-sounding field: nothing in this slice sets or reads it, since
@@ -59,6 +55,15 @@ in the database.
   `default_branch` are genuinely used by the `/repositories` UI, not
   speculative.
 
+- **`repository_access`** — "GitHub listed this repository as accessible to
+  this user". Primary key `(user_id, repository_id)`; both sides
+  **`ON DELETE CASCADE`**. Written only from GitHub's answer for that user's
+  own token, and every user-scoped query goes through it. `confirmed_at` is
+  when GitHub last confirmed access and backs the 2-minute reuse window; null
+  forces a check. `can_write` is whether that answer included write access; it
+  decides only what the web app offers. Migration 0009 seeds rows for existing connectors with null.
+  See [docs/github-integration.md](github-integration.md).
+
 ### Idempotency
 
 Both `github_installations` and `repositories` are upserted via Postgres
@@ -72,7 +77,8 @@ always converges to one row, never a duplicate.
 ```
 users 1--N sessions            (sessions.user_id)
 users 1--N github_installations (github_installations.connected_by_user_id,
-                                  "connector", not full ownership)
+                                  first connector, history only)
+users N--N repositories        (repository_access)
 github_installations 1--N repositories (repositories.installation_id)
 repositories 1--N repository_snapshots (repository_snapshots.repository_id)
 repository_snapshots 1--N analysis_runs (analysis_runs.repository_snapshot_id)
@@ -110,7 +116,7 @@ no multi-user-per-installation sharing model in this slice.
   the run first, matching the fail-closed convention used elsewhere).
   `triggered_by_user_id` references `users.id`, **`ON DELETE RESTRICT`**
   for the same reason. `analyzer_version` is the hardcoded constant from
-  `apps/api/src/analysis/version.ts` (currently `'v1'`) — see "Analyzer
+  `apps/api/src/analysis/version.ts` (currently `'v2'`) — see "Analyzer
   version" below. `status` is app-validated text. `started_at`/`completed_at`
   bound the execution; there is no separate `created_at` on this table
   since `started_at` already serves that purpose.
@@ -162,8 +168,10 @@ manually-bumped string constant — not our own git commit SHA (changes on
 every unrelated change, e.g. a docs edit, so doesn't track "did the
 analyzer change") and not `package.json`'s version (pinned at `0.0.0`, no
 release process bumps it). `v0`: snapshot/run creation only, no repository
-content read. `v1` (current): adds archive acquisition and Stripe/
-TypeScript applicability evidence collection — a real behavior change.
+content read. `v1`: adds archive acquisition and Stripe/TypeScript
+applicability evidence collection — a real behavior change. `v2` (current):
+a member matches only on the exact Stripe type a rule names, so code that
+already reads the replacement field is no longer affected.
 
 ### Analysis-run lifecycle
 
@@ -224,7 +232,7 @@ the implementation.
   bundle — see the `ChangeRule` splitting section below). `provider_
 change_id` references `provider_changes.id`, **`ON DELETE RESTRICT`**.
   `(provider_change_id, version)` is **unique** — `version` is a hardcoded,
-  manually-bumped string (currently `'v1'` for every rule), same
+  manually-bumped string (`'v2'` for the `Invoice.subscription` rule, `'v1'` for the others), same
   convention as `ANALYZER_VERSION`: a future bugfix to a rule's predicate
   bumps that rule's `version` rather than silently rewriting what an
   existing `ImpactAssessment` meant. `predicate_kind` is a code
@@ -601,9 +609,8 @@ produces an `ImpactAssessment`.
 
 ## Open questions
 
-- Multi-tenancy model (row-level ownership vs. schema-per-tenant) is
-  undecided — `connected_by_user_id`'s "first connector wins" behavior is a
-  deliberately minimal stand-in, not a multi-tenancy design.
+- Multi-tenancy model beyond per-person repository access (organizations,
+  Patchwork-side roles) is undecided.
 - Whether/how `is_active` (or an equivalent) gets added once uninstall
   detection exists.
 - Retention policy for `RepositorySnapshot` source data (see

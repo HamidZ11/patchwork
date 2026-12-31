@@ -9,6 +9,14 @@
     ".": {
       "types": "./dist/index.d.ts",
       "default": "./dist/index.js"
+    },
+    "./testing": {
+      "types": "./dist/testing.d.ts",
+      "default": "./dist/testing.js"
+    },
+    "./stored-json": {
+      "types": "./dist/stored-json.d.ts",
+      "default": "./dist/stored-json.js"
     }
   },
   "scripts": {
@@ -23,7 +31,8 @@
     "@patchwork/config": "workspace:*",
     "dotenv": "^16.4.7",
     "drizzle-orm": "^0.38.4",
-    "pg": "^8.13.1"
+    "pg": "^8.13.1",
+    "zod": "^3.24.1"
   },
   "devDependencies": {
     "@types/pg": "^8.11.11",

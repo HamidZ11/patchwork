@@ -1,6 +1,17 @@
 import { createHash } from 'node:crypto';
 import { and, desc, eq, inArray, ne } from 'drizzle-orm';
 import { schema, type Database } from '@patchwork/db';
+import {
+  postconditionChecksSchema,
+  readStoredJson,
+  verificationManifestSchema,
+  type PostconditionCheck,
+  type StoredJson,
+  type VerificationManifest,
+} from '@patchwork/db/stored-json';
+import { repositoryAccessibleTo } from '../github/repository-access.js';
+import type { SavedPatchAttempt } from '../remediation/persistence.js';
+import type { VerificationRunSummary } from '../verification/persistence.js';
 
 const FORBIDDEN_PATH_PATTERNS: RegExp[] = [
   /(^|\/)package\.json$/,
@@ -22,19 +33,16 @@ export interface VerificationRunForPublish {
   patchAttemptStatus: string;
   diff: string | null;
   changedFiles: string[];
-  manifestDiffSha256: string | null;
+  manifest: StoredJson<VerificationManifest>;
+  postconditionChecks: StoredJson<PostconditionCheck[]>;
   repositoryOwner: string;
   repositoryName: string;
   githubInstallationId: number;
 }
 
-interface VerificationManifestShape {
-  patch?: { diffSha256?: string };
-}
-
 /**
- * Looks up a VerificationRun by id, scoped to installations the given
- * user connected -- same ownership-join pattern as
+ * Looks up a VerificationRun by id, scoped to repositories the given
+ * user can access -- same ownership-join pattern as
  * getPatchAttemptForUser, extended two hops further (verification_runs ->
  * patch_attempts). Returns null (never throws) if the run doesn't exist
  * or isn't owned by userId. Includes exactly what the publish-eligibility
@@ -55,6 +63,7 @@ export async function getVerificationRunForPublish(
       patchAttemptStatus: schema.patchAttempts.status,
       diff: schema.patchAttempts.diff,
       changedFiles: schema.patchAttempts.changedFiles,
+      postconditionResult: schema.patchAttempts.postconditionResult,
       repositoryOwner: schema.repositories.owner,
       repositoryName: schema.repositories.name,
       githubInstallationId: schema.githubInstallations.githubInstallationId,
@@ -85,16 +94,11 @@ export async function getVerificationRunForPublish(
       eq(schema.repositories.installationId, schema.githubInstallations.id),
     )
     .where(
-      and(
-        eq(schema.verificationRuns.id, verificationRunId),
-        eq(schema.githubInstallations.connectedByUserId, userId),
-      ),
+      and(eq(schema.verificationRuns.id, verificationRunId), repositoryAccessibleTo(db, userId)),
     )
     .limit(1);
 
   if (!row) return null;
-
-  const manifest = row.manifest as VerificationManifestShape | null;
 
   return {
     id: row.id,
@@ -104,7 +108,8 @@ export async function getVerificationRunForPublish(
     patchAttemptStatus: row.patchAttemptStatus,
     diff: row.diff,
     changedFiles: row.changedFiles,
-    manifestDiffSha256: manifest?.patch?.diffSha256 ?? null,
+    manifest: readStoredJson(verificationManifestSchema, row.manifest),
+    postconditionChecks: readStoredJson(postconditionChecksSchema, row.postconditionResult),
     repositoryOwner: row.repositoryOwner,
     repositoryName: row.repositoryName,
     githubInstallationId: row.githubInstallationId,
@@ -121,36 +126,95 @@ export async function getVerificationRunForPublish(
  * API-authorizes/worker-executes split used by verification.
  */
 export function checkOfflineEligibility(
-  row: VerificationRunForPublish,
-): { kind: 'ok' } | { kind: 'refused'; reason: string } {
+  row: Pick<
+    VerificationRunForPublish,
+    'status' | 'patchAttemptStatus' | 'diff' | 'changedFiles' | 'manifest' | 'postconditionChecks'
+  >,
+):
+  | { kind: 'ok' }
+  /** `code` tells the report which refusal this is, so it can explain it. */
+  | { kind: 'refused'; code: string; reason: string }
+  /** The record of what was verified cannot be read, so nothing proves this
+   * diff is the one that passed. */
+  | { kind: 'verification_unreadable'; unreadableFields: string[] }
+  /** The checks run on this fix are missing or cannot be read. Verifying it
+   * again would not bring them back, so this is reported first. */
+  | { kind: 'fix_checks_unreadable'; unreadableFields: string[] } {
   if (row.patchAttemptStatus !== 'GENERATED') {
     return {
       kind: 'refused',
+      code: 'fix_not_prepared',
       reason: `Patch attempt status is ${row.patchAttemptStatus}, not GENERATED -- nothing to publish.`,
     };
   }
   if (row.status !== 'PASSED') {
     return {
       kind: 'refused',
+      code: 'verification_not_passed',
       reason: `Verification run status is ${row.status}, not PASSED -- only a passed sandbox verification may authorize publishing.`,
     };
   }
   if (!row.diff || row.changedFiles.length === 0) {
-    return { kind: 'refused', reason: 'Patch attempt has no diff to publish.' };
-  }
-  const actualDiffSha256 = createHash('sha256').update(row.diff).digest('hex');
-  if (row.manifestDiffSha256 !== actualDiffSha256) {
     return {
       kind: 'refused',
+      code: 'fix_has_no_changes',
+      reason: 'Patch attempt has no diff to publish.',
+    };
+  }
+  if (!row.postconditionChecks.readable) {
+    return {
+      kind: 'fix_checks_unreadable',
+      unreadableFields: row.postconditionChecks.unreadableFields,
+    };
+  }
+  if (!row.manifest.readable) {
+    return {
+      kind: 'verification_unreadable',
+      unreadableFields: row.manifest.unreadableFields,
+    };
+  }
+  const actualDiffSha256 = createHash('sha256').update(row.diff).digest('hex');
+  if (row.manifest.value.patch.diffSha256 !== actualDiffSha256) {
+    return {
+      kind: 'refused',
+      code: 'fix_changed_since_verified',
       reason: 'The verified diff hash does not match the current patch attempt diff.',
     };
   }
   for (const path of row.changedFiles) {
     if (FORBIDDEN_PATH_PATTERNS.some((pattern) => pattern.test(path))) {
-      return { kind: 'refused', reason: `${path} is a forbidden path for automatic publication.` };
+      return {
+        kind: 'refused',
+        code: 'forbidden_file',
+        reason: `${path} is a forbidden path for automatic publication.`,
+      };
     }
   }
   return { kind: 'ok' };
+}
+
+/**
+ * The code publishing would be refused with, for the report to show before
+ * anyone asks. The same rules as above, so the two cannot disagree. Null when
+ * they pass, or when the run did not: the report already says that itself.
+ */
+export function savedPublishRefusal(
+  attempt: SavedPatchAttempt,
+  run: VerificationRunSummary,
+): string | null {
+  if (attempt.status !== 'GENERATED' || run.manifest === null) return null;
+  const eligibility = checkOfflineEligibility({
+    status: run.status,
+    patchAttemptStatus: attempt.status,
+    diff: attempt.diff,
+    changedFiles: attempt.changedFiles,
+    manifest: run.manifest,
+    postconditionChecks: attempt.postconditionResult
+      ? { readable: true, value: attempt.postconditionResult }
+      : { readable: false, unreadableFields: attempt.unreadableCheckFields ?? [] },
+  });
+  if (eligibility.kind === 'ok') return null;
+  return eligibility.kind === 'refused' ? eligibility.code : eligibility.kind;
 }
 
 export interface PersistedPullRequestAttempt {
@@ -240,13 +304,14 @@ export async function getPullRequestAttemptsForPatchAttempt(
 
 export async function createPendingPullRequestAttempt(
   db: Database,
-  params: { patchAttemptId: string; verificationRunId: string },
+  params: { patchAttemptId: string; verificationRunId: string; requestedByUserId: string },
 ): Promise<PersistedPullRequestAttempt> {
   const [row] = await db
     .insert(schema.pullRequestAttempts)
     .values({
       patchAttemptId: params.patchAttemptId,
       verificationRunId: params.verificationRunId,
+      requestedByUserId: params.requestedByUserId,
       status: 'PENDING',
     })
     .returning();
@@ -308,7 +373,7 @@ export async function getPullRequestAttemptForUser(
     .where(
       and(
         eq(schema.pullRequestAttempts.id, pullRequestAttemptId),
-        eq(schema.githubInstallations.connectedByUserId, userId),
+        repositoryAccessibleTo(db, userId),
       ),
     )
     .limit(1);

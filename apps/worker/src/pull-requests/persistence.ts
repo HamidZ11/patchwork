@@ -1,17 +1,11 @@
 import { and, desc, eq, ne } from 'drizzle-orm';
 import { schema, type Database } from '@patchwork/db';
-import type { PublishContext, PublishOutcome } from './types.js';
-
-interface VerificationManifestShape {
-  patch?: { diffSha256?: string };
-}
-
-/** Matches apps/api/src/remediation/types.ts's PostconditionCheck shape (patch_attempts.postcondition_result's persisted jsonb) -- not re-imported across the app boundary, per ADR-001. */
-interface PersistedPostconditionCheck {
-  name: string;
-  passed: boolean;
-  detail: string;
-}
+import {
+  postconditionChecksSchema,
+  readStoredJson,
+  verificationManifestSchema,
+} from '@patchwork/db/stored-json';
+import type { PublishContext, PublishOutcome, UnreadableRecord } from './types.js';
 
 /**
  * Everything the worker needs to publish one PullRequestAttempt, joined
@@ -21,12 +15,16 @@ interface PersistedPostconditionCheck {
  * github_installations, plus the linked verification_run and its steps.
  * No ownership filter here -- the same trust boundary as
  * getPatchAttemptForVerification: ownership was already enforced when the
- * PENDING row was created via the API route.
+ * PENDING row was created via the API route. That was then: run.ts asks
+ * GitHub about `requestedBy` again before each write.
+ *
+ * Saved JSON that cannot be read is absent from the context, which run.ts
+ * refuses to publish without, and listed in `unreadable` for the log.
  */
 export async function getPublishContext(
   db: Database,
   pullRequestAttemptId: string,
-): Promise<PublishContext | null> {
+): Promise<{ context: PublishContext; unreadable: UnreadableRecord[] } | null> {
   const [row] = await db
     .select({
       patchAttemptId: schema.patchAttempts.id,
@@ -53,6 +51,8 @@ export async function getPublishContext(
       providerChangeSourceUrl: schema.providerChanges.sourceUrl,
       providerChangeExternalId: schema.providerChanges.externalId,
       migrationRequirement: schema.ruleVersions.migrationRequirement,
+      requesterGithubUserId: schema.users.githubUserId,
+      requesterGithubLogin: schema.users.githubLogin,
     })
     .from(schema.pullRequestAttempts)
     .innerJoin(
@@ -91,6 +91,7 @@ export async function getPublishContext(
       schema.githubInstallations,
       eq(schema.repositories.installationId, schema.githubInstallations.id),
     )
+    .leftJoin(schema.users, eq(schema.pullRequestAttempts.requestedByUserId, schema.users.id))
     .where(eq(schema.pullRequestAttempts.id, pullRequestAttemptId))
     .limit(1);
 
@@ -106,21 +107,33 @@ export async function getPublishContext(
     .where(eq(schema.verificationSteps.verificationRunId, row.verificationRunId))
     .orderBy(schema.verificationSteps.sequence);
 
-  const manifest = row.verificationManifest as VerificationManifestShape | null;
+  const unreadable: UnreadableRecord[] = [];
+  const manifest = readStoredJson(verificationManifestSchema, row.verificationManifest);
+  if (!manifest.readable) {
+    unreadable.push({
+      record: 'verification record',
+      unreadableFields: manifest.unreadableFields,
+    });
+  }
 
-  return {
+  const checks = readStoredJson(postconditionChecksSchema, row.postconditionResult);
+  if (!checks.readable) {
+    unreadable.push({ record: 'check results', unreadableFields: checks.unreadableFields });
+  }
+
+  const context: PublishContext = {
     patchAttemptId: row.patchAttemptId,
     impactAssessmentId: row.impactAssessmentId,
     patchAttemptStatus: row.patchAttemptStatus,
     diff: row.diff,
     changedFiles: row.changedFiles,
     transformationKind: row.transformationKind,
-    postconditionChecks: (
-      (row.postconditionResult as PersistedPostconditionCheck[] | null) ?? []
-    ).map((check) => ({ name: check.name, passed: check.passed })),
+    postconditionChecks: checks.readable
+      ? checks.value.map(({ name, passed }) => ({ name, passed }))
+      : null,
     verificationRunId: row.verificationRunId,
     verificationRunStatus: row.verificationRunStatus,
-    verificationDiffSha256: manifest?.patch?.diffSha256 ?? null,
+    verificationDiffSha256: manifest.readable ? manifest.value.patch.diffSha256 : null,
     verificationSteps: stepRows,
     nodeVersion: row.nodeVersion,
     nodeVersionSource: row.nodeVersionSource,
@@ -136,7 +149,12 @@ export async function getPublishContext(
     providerChangeSourceUrl: row.providerChangeSourceUrl,
     providerChangeExternalId: row.providerChangeExternalId,
     migrationRequirement: row.migrationRequirement,
+    requestedBy:
+      row.requesterGithubUserId !== null && row.requesterGithubLogin !== null
+        ? { githubUserId: row.requesterGithubUserId, githubLogin: row.requesterGithubLogin }
+        : null,
   };
+  return { context, unreadable };
 }
 
 /**

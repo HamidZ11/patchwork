@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest';
+import { ALL_BENCHMARK_CASES } from '../cases/index.js';
 import { runBenchmark } from '../run.js';
 
 /**
@@ -66,5 +67,30 @@ describe('impact engine benchmark (safety gate)', () => {
 
     expect(report.byCorpus.historical.totalCases).toBeGreaterThanOrEqual(1);
     expect(report.byCorpus.historical.falseNotAffectedSafetyFailures).toBe(0);
+  });
+
+  it('reports no affected code where there is none, and finds every labelled location', () => {
+    const report = runBenchmark();
+
+    expect(
+      report.caseOutcomes
+        .filter(
+          (outcome) =>
+            outcome.bucket === 'FALSE_POSITIVE' || outcome.findingLocationsCorrect === false,
+        )
+        .map((outcome) => outcome.case.id),
+    ).toEqual([]);
+  });
+
+  it('counts a case as wrong when it reports more findings than its label', () => {
+    const [labelled] = ALL_BENCHMARK_CASES.filter(
+      (benchmarkCase) => benchmarkCase.id === 'invoice-subscription-positive-direct-access',
+    );
+    const mislabelled = {
+      ...labelled!,
+      expected: { ...labelled!.expected, findingCount: 2 },
+    };
+    const [outcome] = runBenchmark([mislabelled]).caseOutcomes;
+    expect(outcome!.findingLocationsCorrect).toBe(false);
   });
 });

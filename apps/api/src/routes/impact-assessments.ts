@@ -8,7 +8,11 @@ import {
   upsertImpactAssessment,
   upsertProviderChangeAndRuleVersion,
 } from '../analysis/impact-persistence.js';
-import { getPullRequestAttemptsForPatchAttempts } from '../pull-requests/persistence.js';
+import {
+  getPullRequestAttemptsForPatchAttempts,
+  savedPublishRefusal,
+} from '../pull-requests/persistence.js';
+import type { RequireRepositoryAccess } from '../plugins/repository-access.js';
 import { requireAuth } from '../plugins/session.js';
 import { getPatchAttemptsForAssessments } from '../remediation/persistence.js';
 import { findRecipeForPredicateKind } from '../remediation/registry.js';
@@ -18,6 +22,7 @@ export interface ImpactAssessmentsRoutesDeps {
   db: Database;
   githubClient: GitHubClient;
   githubAppAuth: GitHubAppAuth;
+  requireRepositoryAccess: RequireRepositoryAccess;
 }
 
 /**
@@ -34,7 +39,7 @@ export function registerImpactAssessmentsRoutes(
 ): void {
   app.post<{ Params: { id: string } }>(
     '/analysis-runs/:id/impact-assessments',
-    { preHandler: requireAuth },
+    { preHandler: [requireAuth, deps.requireRepositoryAccess('analysisRun', 'read')] },
     async (request, reply) => {
       const run = await getAnalysisRunForUser(deps.db, request.user!.id, request.params.id);
       if (!run) {
@@ -45,6 +50,18 @@ export function registerImpactAssessmentsRoutes(
           error: 'Conflict',
           message:
             'This analysis run has no evidence to assess (it did not complete successfully).',
+        });
+      }
+      if (!run.evidence.readable) {
+        // Never assessed anyway: evidence with a piece missing can look like a
+        // repository without Stripe, and come out as "Not affected".
+        request.log.error(
+          { analysisRunId: run.id, unreadableFields: run.evidence.unreadableFields },
+          'saved stripe evidence could not be read',
+        );
+        return reply.status(409).send({
+          error: 'Conflict',
+          message: 'The saved analysis cannot be read. Analyse the repository again.',
         });
       }
 
@@ -59,7 +76,7 @@ export function registerImpactAssessmentsRoutes(
             commitSha: run.commitSha,
             githubInstallationId: run.githubInstallationId,
           },
-          run.evidence,
+          run.evidence.value,
           { client: deps.githubClient, appAuth: deps.githubAppAuth },
         );
       } catch (error) {
@@ -110,24 +127,45 @@ export function registerImpactAssessmentsRoutes(
    */
   app.get<{ Params: { id: string } }>(
     '/analysis-runs/:id',
-    { preHandler: requireAuth },
+    { preHandler: [requireAuth, deps.requireRepositoryAccess('analysisRun', 'read')] },
     async (request, reply) => {
       const run = await getAnalysisRunDetail(deps.db, request.user!.id, request.params.id);
       if (!run) {
         return reply.status(404).send({ error: 'Not Found', message: 'Analysis run not found.' });
       }
 
+      const { evidence } = run;
+      if (evidence?.readable === false) {
+        request.log.error(
+          { analysisRunId: run.id, unreadableFields: evidence.unreadableFields },
+          'saved stripe evidence could not be read',
+        );
+      }
+
       const patchAttemptsByAssessment = await getPatchAttemptsForAssessments(
         deps.db,
         run.assessments.map((assessment) => assessment.id),
       );
-      const allPatchAttemptIds = [...patchAttemptsByAssessment.values()].flatMap((attempts) =>
-        attempts.map((attempt) => attempt.id),
-      );
+      const allPatchAttempts = [...patchAttemptsByAssessment.values()].flat();
+      const allPatchAttemptIds = allPatchAttempts.map((attempt) => attempt.id);
+      for (const { id, unreadableCheckFields } of allPatchAttempts) {
+        if (!unreadableCheckFields) continue;
+        request.log.error(
+          { patchAttemptId: id, unreadableFields: unreadableCheckFields },
+          'saved check results could not be read',
+        );
+      }
       const verificationRunsByPatchAttempt = await getVerificationRunsForPatchAttempts(
         deps.db,
         allPatchAttemptIds,
       );
+      for (const { id, manifest } of [...verificationRunsByPatchAttempt.values()].flat()) {
+        if (manifest?.readable !== false) continue;
+        request.log.error(
+          { verificationRunId: id, unreadableFields: manifest.unreadableFields },
+          'saved verification record could not be read',
+        );
+      }
       const pullRequestAttemptsByPatchAttempt = await getPullRequestAttemptsForPatchAttempts(
         deps.db,
         allPatchAttemptIds,
@@ -136,15 +174,30 @@ export function registerImpactAssessmentsRoutes(
       return reply.send({
         analysisRun: {
           ...run,
+          evidence: evidence?.readable ? evidence.value : null,
+          evidenceUnreadable: evidence?.readable === false,
+          viewerCanWrite: request.canWriteRepository,
           assessments: run.assessments.map((assessment) => ({
             ...assessment,
             remediationSupported:
               findRecipeForPredicateKind(assessment.predicateKind) !== undefined,
-            patchAttempts: (patchAttemptsByAssessment.get(assessment.id) ?? []).map((attempt) => ({
-              ...attempt,
-              verificationRuns: verificationRunsByPatchAttempt.get(attempt.id) ?? [],
-              pullRequestAttempts: pullRequestAttemptsByPatchAttempt.get(attempt.id) ?? [],
-            })),
+            patchAttempts: (patchAttemptsByAssessment.get(assessment.id) ?? []).map((saved) => {
+              const { unreadableCheckFields: _logged, ...attempt } = saved;
+              return {
+                ...attempt,
+                verificationRuns: (verificationRunsByPatchAttempt.get(attempt.id) ?? []).map(
+                  (run) => {
+                    const { manifest, ...verificationRun } = run;
+                    return {
+                      ...verificationRun,
+                      recordUnreadable: manifest?.readable === false,
+                      publishRefusal: savedPublishRefusal(saved, run),
+                    };
+                  },
+                ),
+                pullRequestAttempts: pullRequestAttemptsByPatchAttempt.get(attempt.id) ?? [],
+              };
+            }),
           })),
         },
       });

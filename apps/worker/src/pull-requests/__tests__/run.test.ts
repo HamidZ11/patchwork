@@ -54,6 +54,7 @@ function fixtureContext(overrides: Partial<PublishContext> = {}): PublishContext
     providerChangeSourceUrl: 'https://docs.stripe.com/changelog/example',
     providerChangeExternalId: 'basil-example',
     migrationRequirement: 'Use invoice.parent.subscription_details.subscription instead.',
+    requestedBy: { githubUserId: 7, githubLogin: 'requester' },
     ...overrides,
   };
 }
@@ -112,6 +113,23 @@ describe('publishPullRequest', () => {
 
     expect(outcome.status).toBe('REFUSED');
     expect(outcome.failureCategory).toBe('POLICY_REFUSAL');
+  });
+
+  it.each<[string, Parameters<typeof fixtureContext>[0], RegExp]>([
+    ['the fix was not prepared', { patchAttemptStatus: 'REFUSED' }, /prepare the fix again/i],
+    ['the fix changes nothing', { diff: null }, /prepare the fix again/i],
+    ['the verification failed', { verificationRunStatus: 'FAILED' }, /verify the fix again/i],
+    ['the check results are lost', { postconditionChecks: null }, /prepare the fix again/i],
+    ['the verification record is lost', { verificationDiffSha256: null }, /verify the fix again/i],
+    ['the fix is not the verified one', { verificationDiffSha256: 'x' }, /verify the fix again/i],
+    ['a file may not be published', { changedFiles: ['package.json'] }, /package\.json.*by hand/i],
+  ])('says what to do next when it refuses because %s', async (_name, overrides, nextStep) => {
+    const repo = baseRepo();
+    const outcome = await publishPullRequest(fixtureContext(overrides), deps(repo));
+
+    expect(outcome).toMatchObject({ status: 'REFUSED', failureCategory: 'POLICY_REFUSAL' });
+    expect(outcome.failureReason).toMatch(nextStep);
+    expect(repo.prs).toHaveLength(0);
   });
 
   it('refuses with POLICY_REFUSAL when the verified diff hash does not match', async () => {
@@ -286,5 +304,94 @@ describe('publishPullRequest', () => {
 
     expect(outcome.status).toBe('OPENED');
     expect(repo.prs).toHaveLength(1);
+  });
+
+  describe('re-checks the person who asked, just before writing', () => {
+    type Answer = Awaited<
+      ReturnType<ReturnType<typeof baseRepo>['client']['getUserRepositoryPermission']>
+    >;
+    /** Answers the permission question from a list, repeating the last entry. */
+    function repoAnswering(...answers: (Answer | Error)[]) {
+      const asked: string[] = [];
+      const repo = baseRepo({
+        getUserRepositoryPermission: async (owner, name, login) => {
+          const answer = answers[Math.min(asked.length, answers.length - 1)]!;
+          asked.push(`${owner}/${name}:${login}`);
+          if (answer instanceof Error) throw answer;
+          return answer;
+        },
+      });
+      return { repo, asked };
+    }
+    const can = (permission: string): Answer => ({ permission, userId: 7 });
+
+    function expectNothingWritten(repo: ReturnType<typeof baseRepo>) {
+      expect(repo.blobs.size).toBe(0);
+      expect(repo.trees.size).toBe(1); // the pre-existing base tree
+      expect(repo.commits.size).toBe(1); // the analysed commit
+      expect(repo.refs.size).toBe(1); // the default branch
+      expect(repo.prs).toHaveLength(0);
+    }
+
+    it('publishes when GitHub confirms write access, asking about that person on that repository', async () => {
+      const { repo, asked } = repoAnswering(can('write'));
+      const outcome = await publishPullRequest(fixtureContext(), deps(repo));
+      expect(outcome.status).toBe('OPENED');
+      expect(new Set(asked)).toEqual(new Set(['octocat/hello-world:requester']));
+    });
+
+    it.each([
+      ['only has read access', can('read')],
+      ['has no access any more', can('none')],
+      ['is unknown to GitHub', null],
+      ['has a login that now belongs to another account', { permission: 'admin', userId: 8 }],
+    ])('writes nothing when the requester %s', async (_label, answer) => {
+      const { repo } = repoAnswering(answer);
+      const outcome = await publishPullRequest(fixtureContext(), deps(repo));
+
+      expect(outcome.status).toBe('REFUSED');
+      expect(outcome.failureCategory).toBe('REQUESTER_NOT_PERMITTED');
+      expect(outcome.failureReason).toMatch(/requester.*write access.*octocat\/hello-world/);
+      expectNothingWritten(repo);
+    });
+
+    it('writes nothing when GitHub cannot be reached to confirm it', async () => {
+      const { repo } = repoAnswering(new TypeError('fetch failed'));
+      const outcome = await publishPullRequest(fixtureContext(), deps(repo));
+
+      expect(outcome.status).toBe('FAILED');
+      expect(outcome.failureCategory).toBe('REQUESTER_ACCESS_UNCONFIRMED');
+      expect(outcome.failureReason).toMatch(/could not confirm.*write access/i);
+      expectNothingWritten(repo);
+    });
+
+    it('writes nothing when there is no record of who asked', async () => {
+      const { repo, asked } = repoAnswering(can('admin'));
+      const outcome = await publishPullRequest(fixtureContext({ requestedBy: null }), deps(repo));
+      expect(outcome.status).toBe('REFUSED');
+      expect(outcome.failureCategory).toBe('REQUESTER_NOT_PERMITTED');
+      expect(asked).toEqual([]);
+      expectNothingWritten(repo);
+    });
+
+    it('creates no branch when access goes away while the commit is being built', async () => {
+      const { repo } = repoAnswering(can('write'), can('read'));
+      const outcome = await publishPullRequest(fixtureContext(), deps(repo));
+
+      expect(outcome.status).toBe('REFUSED');
+      expect(outcome.failureCategory).toBe('REQUESTER_NOT_PERMITTED');
+      expect(repo.refs.size).toBe(1);
+      expect(repo.prs).toHaveLength(0);
+    });
+
+    it('opens no pull request when access goes away after the branch exists, and records the branch', async () => {
+      const { repo } = repoAnswering(can('write'), can('write'), can('read'));
+      const outcome = await publishPullRequest(fixtureContext(), deps(repo));
+
+      expect(outcome.status).toBe('REFUSED');
+      expect(outcome.failureCategory).toBe('REQUESTER_NOT_PERMITTED');
+      expect(repo.prs).toHaveLength(0);
+      expect(repo.refs.get(outcome.branchName!)).toBe(outcome.commitSha);
+    });
   });
 });

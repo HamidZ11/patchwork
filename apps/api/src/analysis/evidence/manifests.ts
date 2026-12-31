@@ -21,17 +21,25 @@ export interface ManifestDiscoveryResult {
   parseFailures: string[];
 }
 
-/** Directory containing manifestPath, '' for a root-level package.json. */
-export function workspacePathOf(manifestPath: string): string {
+export type ManifestPath = 'package.json' | `${string}/package.json`;
+
+export function isManifest(file: ExtractedFile): file is ExtractedFile & { path: ManifestPath } {
+  return file.path === 'package.json' || file.path.endsWith('/package.json');
+}
+
+/**
+ * Directory containing manifestPath, '' for a root-level package.json. Only a
+ * manifest's own path is accepted: a source file's directory is not its
+ * workspace, which is what nearestWorkspaceFor is for.
+ */
+export function workspacePathOf(manifestPath: ManifestPath): string {
   const index = manifestPath.lastIndexOf('/');
   return index === -1 ? '' : manifestPath.slice(0, index);
 }
 
 /** Every workspace directory (one containing a package.json) found in an extracted file set. */
 export function discoverWorkspaceDirs(files: ExtractedFile[]): string[] {
-  const dirs = files
-    .filter((file) => file.path === 'package.json' || file.path.endsWith('/package.json'))
-    .map((file) => workspacePathOf(file.path));
+  const dirs = files.filter(isManifest).map((file) => workspacePathOf(file.path));
   return dirs.length === 0 ? [''] : dirs;
 }
 
@@ -65,9 +73,7 @@ export function nearestWorkspaceFor(filePath: string, workspaceDirs: string[]): 
  * `workspaceConfigDiscovered` is informational coverage metadata only.
  */
 export function discoverManifests(files: ExtractedFile[]): ManifestDiscoveryResult {
-  const manifestFiles = files.filter(
-    (file) => file.path === 'package.json' || file.path.endsWith('/package.json'),
-  );
+  const manifestFiles = files.filter(isManifest);
   const hasPnpmWorkspaceFile = files.some((file) => file.path === 'pnpm-workspace.yaml');
 
   const stripeDeclarations: StripeDeclaration[] = [];

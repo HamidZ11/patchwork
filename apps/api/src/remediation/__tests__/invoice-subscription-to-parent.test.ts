@@ -126,6 +126,133 @@ describe('Rule B recipe: Invoice.subscription -> parent.subscription_details.sub
     expect(result.reason).toMatch(/write target/i);
   });
 
+  it.each([
+    'const x = holder?.invoice.subscription;',
+    'const x = holder?.invoice!.subscription;',
+    'const x = holder?.invoice.subscription === undefined;',
+  ])(
+    'refuses an optional chain that starts further left, where undefined would become null: %s',
+    (line) => {
+      const before = fileWithInvoice(['const holder = id ? { invoice } : undefined;', `${line}`]);
+      const result = recipe.transformFile(before, [finding(6)]);
+      expect(result).toMatchObject({
+        kind: 'refused',
+        reason: expect.stringMatching(/optional chaining/i),
+      });
+    },
+  );
+
+  it.each([
+    'delete invoice.subscription;',
+    'delete (invoice.subscription);',
+    'delete (invoice.subscription as any);',
+    '(invoice.subscription as any) = id;',
+    '(<any>invoice.subscription) = id;',
+    '(invoice.subscription satisfies unknown) = id;',
+    'invoice.subscription! = id;',
+    '(invoice.subscription as any)++;',
+    '[invoice.subscription as any] = [id];',
+    '({ a: invoice.subscription! } = { a: id });',
+    'for (invoice.subscription! of [id]) {}',
+  ])('refuses a write or delete, however it is wrapped: %s', (line) => {
+    const before = fileWithInvoice([line]);
+    const result = recipe.transformFile(before, [finding(5)]);
+    expect(result).toMatchObject({
+      kind: 'refused',
+      reason: expect.stringMatching(/write target/i),
+    });
+  });
+
+  it.each([
+    'const x = (invoice.subscription as any).id;',
+    'const x = invoice.subscription!;',
+    'const x = [invoice.subscription as string];',
+  ])('still rewrites a read through a type assertion: %s', (line) => {
+    const before = fileWithInvoice([line]);
+    const result = recipe.transformFile(before, [finding(5)]);
+    expect(result).toMatchObject({
+      kind: 'transformed',
+      newText: before.replace('invoice.subscription', REPLACEMENT),
+    });
+  });
+
+  it('refuses where the new opening bracket would turn the line above into a call', () => {
+    const before = fileWithInvoice(['const total = id', 'invoice.subscription && run(total)']);
+    const result = recipe.transformFile(before, [finding(6)]);
+    expect(result).toMatchObject({
+      kind: 'refused',
+      reason: expect.stringMatching(/semicolon/i),
+    });
+  });
+
+  it('rewrites the start of a statement when the one above it is closed', () => {
+    const before = fileWithInvoice(['const total = id;', 'invoice.subscription && run(total);']);
+    expect(recipe.transformFile(before, [finding(6)]).kind).toBe('transformed');
+  });
+
+  // --- ONE FINDING, ONE EDIT ------------------------------------------------
+
+  it('rewrites only the old read on a line that already reads the new field', () => {
+    const before = fileWithInvoice([
+      'return invoice.parent?.subscription_details?.subscription ?? invoice.subscription;',
+    ]);
+    const result = recipe.transformFile(before, [finding(5)]);
+    expect(result).toMatchObject({
+      kind: 'transformed',
+      newText: before.replace('invoice.subscription;', `${REPLACEMENT};`),
+    });
+  });
+
+  it('refuses two findings for one access instead of applying the edit twice', () => {
+    const before = fileWithInvoice([
+      'return invoice.parent?.subscription_details?.subscription ?? invoice.subscription;',
+    ]);
+    const result = recipe.transformFile(before, [finding(5), finding(5)]);
+    expect(result).toMatchObject({
+      kind: 'refused',
+      reason: expect.stringMatching(/one to one/i),
+    });
+  });
+
+  it.each([
+    'const { subscription } = invoice; const again = invoice.subscription;',
+    'return [invoice.subscription, invoice.subscription];',
+  ])('refuses two uses on one line, since a finding cannot say which it means: %s', (line) => {
+    const before = fileWithInvoice([line]);
+    const result = recipe.transformFile(before, [finding(5), finding(5)]);
+    expect(result).toMatchObject({
+      kind: 'refused',
+      reason: expect.stringMatching(/ambiguous/i),
+    });
+  });
+
+  it.each(['const b = invoice.subscription;', 'const { subscription: b } = invoice;'])(
+    'refuses when the file has an old read that no finding covers: %s',
+    (line) => {
+      const before = fileWithInvoice(['const a = invoice.subscription;', line]);
+      const result = recipe.transformFile(before, [finding(5)]);
+      expect(result).toMatchObject({
+        kind: 'refused',
+        reason: expect.stringMatching(/one to one/i),
+      });
+    },
+  );
+
+  it('refuses one access nested inside another, whose edits would overlap', () => {
+    const before = fileWithInvoice([
+      'const pick = <T>(_: unknown, value: T): T => value;',
+      'return pick(',
+      '  invoice.subscription,',
+      '  invoice,',
+      ').subscription;',
+    ]);
+    const result = recipe.transformFile(before, [finding(6), finding(7)]);
+    expect(result).toMatchObject({
+      kind: 'refused',
+      reason: expect.stringMatching(/inside another/i),
+    });
+  });
+
   // --- NEGATIVE SAFETY --------------------------------------------------------
 
   it('11. unrelated same-named property on a non-Stripe object is untouched', () => {
@@ -199,6 +326,10 @@ describe('Rule B recipe: Invoice.subscription -> parent.subscription_details.sub
 
   // --- POSTCONDITIONS -----------------------------------------------------
 
+  it('is a new version of the recipe, since what it refuses changed', () => {
+    expect(recipe.transformationVersion).toBe('v2');
+  });
+
   it('postconditions pass for a correctly transformed file', () => {
     const before = fileWithInvoice(['return invoice.subscription;']);
     const result = recipe.transformFile(before, [finding(5)]);
@@ -219,6 +350,29 @@ describe('Rule B recipe: Invoice.subscription -> parent.subscription_details.sub
     const brokenAfter = fileWithInvoice(['return invoice.subscription; // not actually removed']);
     const checks = recipe.checkPostconditions(before, brokenAfter, 'src/billing.ts');
     expect(checks.find((c) => c.name === 'old affected pattern absent')?.passed).toBe(false);
+  });
+
+  it.each([
+    ['src/billing.ts', 'const x = (;'],
+    ['src/billing.ts', `${STRIPE_IMPORT}\nconst x = ${REPLACEMENT}) ?? null;`],
+    ['src/billing.js', 'const x = (;'],
+    ['src/billing.tsx', 'const x = <p>;'],
+  ])('the "parses" postcondition fails on a syntax error in %s: %s', (path, after) => {
+    const before = fileWithInvoice(['return invoice.subscription;']);
+    const checks = recipe.checkPostconditions(before, after, path);
+    const parses = checks.find((check) => check.name === 'rewritten source parses');
+    expect(parses?.passed).toBe(false);
+    expect(parses?.detail).toMatch(new RegExp(`^${path}:\\d+: `));
+  });
+
+  it('the "parses" postcondition reads a .tsx file as JSX, not as a broken .ts file', () => {
+    const before = fileWithInvoice([
+      'const sub = invoice.subscription;',
+      'return <p className="sub">{sub}</p>;',
+    ]);
+    const after = before.replace('invoice.subscription', REPLACEMENT);
+    const checks = recipe.checkPostconditions(before, after, 'src/invoice.tsx');
+    expect(checks.filter((check) => !check.passed)).toEqual([]);
   });
 
   // --- THE 9 USER-SPECIFIED READ-CONTEXT EXAMPLES --------------------------

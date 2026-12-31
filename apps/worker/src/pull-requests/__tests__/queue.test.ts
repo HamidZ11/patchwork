@@ -5,6 +5,7 @@ import pino from 'pino';
 import { eq } from 'drizzle-orm';
 import { loadEnv } from '@patchwork/config';
 import { createDbClient, schema, type DbClient } from '@patchwork/db';
+import type { PostconditionCheck, VerificationManifest } from '@patchwork/db/stored-json';
 import { fakeGitHubAppAuth } from '../../__tests__/fixtures.js';
 import { processNextPendingPullRequestAttempt } from '../process.js';
 import {
@@ -31,6 +32,29 @@ const DIFF = createTwoFilesPatch(
 );
 const DIFF_SHA256 = createHash('sha256').update(DIFF).digest('hex');
 
+const CHECKS: PostconditionCheck[] = [
+  { name: 'replacement pattern present', passed: true, detail: 'src/billing.ts' },
+];
+
+function manifestFor(patchAttemptId: string, diffSha256: string): VerificationManifest {
+  return {
+    version: 1,
+    workingDirectory: '.',
+    runtime: {
+      node: { version: '20', source: 'patchwork_default' },
+      packageManager: { name: 'npm', version: null },
+    },
+    patch: { patchAttemptId, diffSha256 },
+    installCommand: { executable: 'npm', args: ['ci'] },
+    commands: [{ kind: 'test', executable: 'npm', args: ['run', 'test'], timeoutMs: 60_000 }],
+    timeoutPolicy: { perCommandMs: 60_000, totalMs: 120_000 },
+    networkPolicy: {
+      install: { mode: 'allowlist', allowedHosts: ['registry.npmjs.org'] },
+      verify: { mode: 'deny-all' },
+    },
+  };
+}
+
 /**
  * Deliberately one file, not split across queue.test.ts/process.test.ts --
  * same reasoning as verification/__tests__/queue.test.ts's own doc
@@ -52,7 +76,13 @@ describe('pull request attempt queue (real database)', () => {
   }
 
   async function createVerificationRunChain(
-    options: { diff?: string | null; verificationStatus?: string; diffSha256?: string | null } = {},
+    options: {
+      diff?: string | null;
+      verificationStatus?: string;
+      /** What is saved in place of a complete verification record. */
+      brokenManifest?: (manifest: VerificationManifest) => unknown;
+      postconditionResult?: unknown;
+    } = {},
   ): Promise<{ patchAttemptId: string; verificationRunId: string; userId: string }> {
     const githubUserId = uniqueId();
     const [user] = await db.db
@@ -137,18 +167,18 @@ describe('pull request attempt queue (real database)', () => {
         status: 'GENERATED',
         diff,
         changedFiles: diff ? ['src/billing.ts'] : [],
+        postconditionResult:
+          options.postconditionResult === undefined ? CHECKS : options.postconditionResult,
       })
       .returning();
-    const diffSha256 = options.diffSha256 === undefined ? DIFF_SHA256 : options.diffSha256;
+    const manifest = manifestFor(patchAttempt!.id, DIFF_SHA256);
     const [verificationRun] = await db.db
       .insert(schema.verificationRuns)
       .values({
         patchAttemptId: patchAttempt!.id,
         status: options.verificationStatus ?? 'PASSED',
         manifestVersion: '1',
-        manifest: diffSha256
-          ? { version: 1, patch: { patchAttemptId: patchAttempt!.id, diffSha256 } }
-          : null,
+        manifest: options.brokenManifest ? options.brokenManifest(manifest) : manifest,
         sandboxProvider: 'e2b',
         nodeVersion: '20',
         nodeVersionSource: 'patchwork_default',
@@ -341,7 +371,12 @@ describe('pull request attempt queue (real database)', () => {
       const { patchAttemptId, verificationRunId, userId } = await createVerificationRunChain();
       const [attempt] = await db.db
         .insert(schema.pullRequestAttempts)
-        .values({ patchAttemptId, verificationRunId, status: 'PENDING' })
+        .values({
+          patchAttemptId,
+          verificationRunId,
+          requestedByUserId: userId,
+          status: 'PENDING',
+        })
         .returning();
 
       const repo = createFakeGitHubRepo({
@@ -380,7 +415,12 @@ describe('pull request attempt queue (real database)', () => {
       const { patchAttemptId, verificationRunId, userId } = await createVerificationRunChain();
       const [attempt] = await db.db
         .insert(schema.pullRequestAttempts)
-        .values({ patchAttemptId, verificationRunId, status: 'PENDING' })
+        .values({
+          patchAttemptId,
+          verificationRunId,
+          requestedByUserId: userId,
+          status: 'PENDING',
+        })
         .returning();
 
       const repo = createFakeGitHubRepo({
@@ -419,7 +459,12 @@ describe('pull request attempt queue (real database)', () => {
 
       const [firstAttempt] = await db.db
         .insert(schema.pullRequestAttempts)
-        .values({ patchAttemptId, verificationRunId, status: 'PENDING' })
+        .values({
+          patchAttemptId,
+          verificationRunId,
+          requestedByUserId: userId,
+          status: 'PENDING',
+        })
         .returning();
       await processNextPendingPullRequestAttempt({
         db: db.db,
@@ -437,7 +482,12 @@ describe('pull request attempt queue (real database)', () => {
 
       const [secondAttempt] = await db.db
         .insert(schema.pullRequestAttempts)
-        .values({ patchAttemptId, verificationRunId, status: 'PENDING' })
+        .values({
+          patchAttemptId,
+          verificationRunId,
+          requestedByUserId: userId,
+          status: 'PENDING',
+        })
         .returning();
       await processNextPendingPullRequestAttempt({
         db: db.db,
@@ -459,5 +509,158 @@ describe('pull request attempt queue (real database)', () => {
 
       await cleanup(userId);
     });
+
+    it.each([
+      {
+        label: 'the requester lost write access while it was queued',
+        answer: async (login: string) => ({
+          permission: 'read',
+          userId: Number(login.replace(/^test-/, '')),
+        }),
+        status: 'REFUSED',
+        category: 'REQUESTER_NOT_PERMITTED',
+        reason: /does not have write access/,
+      },
+      {
+        label: 'GitHub is down',
+        answer: async () => {
+          throw new TypeError('fetch failed');
+        },
+        status: 'FAILED',
+        category: 'REQUESTER_ACCESS_UNCONFIRMED',
+        reason: /could not confirm/,
+      },
+    ])('publishes nothing and records why when $label', async (scenario) => {
+      const { patchAttemptId, verificationRunId, userId } = await createVerificationRunChain();
+      const [attempt] = await db.db
+        .insert(schema.pullRequestAttempts)
+        .values({
+          patchAttemptId,
+          verificationRunId,
+          requestedByUserId: userId,
+          status: 'PENDING',
+        })
+        .returning();
+      const repo = createFakeGitHubRepo(
+        {
+          defaultBranch: 'main',
+          defaultBranchSha: ANALYSED_SHA,
+          files: { 'src/billing.ts': BEFORE },
+        },
+        { getUserRepositoryPermission: (_owner, _name, login) => scenario.answer(login) },
+      );
+
+      await processNextPendingPullRequestAttempt({
+        db: db.db,
+        githubClient: repo.client,
+        githubAppAuth: fakeGitHubAppAuth(),
+        appSlug: 'patchwork-dev',
+        logger: pino({ level: 'silent' }),
+        workerId: 'test-worker',
+      });
+
+      const [updated] = await db.db
+        .select()
+        .from(schema.pullRequestAttempts)
+        .where(eq(schema.pullRequestAttempts.id, attempt!.id));
+      expect(updated).toMatchObject({
+        status: scenario.status,
+        failureCategory: scenario.category,
+        failureReason: expect.stringMatching(scenario.reason),
+        commitSha: null,
+        githubPrNumber: null,
+      });
+      expect(repo.blobs.size).toBe(0);
+      expect(repo.refs.size).toBe(1);
+      expect(repo.prs).toHaveLength(0);
+
+      await cleanup(userId);
+    });
+
+    /** Runs one publish request against saved data that is broken, with
+     * everything else in order: GitHub works and the requester may write. */
+    async function publishWith(options: Parameters<typeof createVerificationRunChain>[0]) {
+      const chain = await createVerificationRunChain(options);
+      const [attempt] = await db.db
+        .insert(schema.pullRequestAttempts)
+        .values({
+          patchAttemptId: chain.patchAttemptId,
+          verificationRunId: chain.verificationRunId,
+          requestedByUserId: chain.userId,
+          status: 'PENDING',
+        })
+        .returning();
+      const repo = createFakeGitHubRepo({
+        defaultBranch: 'main',
+        defaultBranchSha: ANALYSED_SHA,
+        files: { 'src/billing.ts': BEFORE },
+      });
+      const lines: string[] = [];
+      await processNextPendingPullRequestAttempt({
+        db: db.db,
+        githubClient: repo.client,
+        githubAppAuth: fakeGitHubAppAuth(),
+        appSlug: 'patchwork-dev',
+        logger: pino({ level: 'error' }, { write: (line: string) => lines.push(line) }),
+        workerId: 'test-worker',
+      });
+      const [updated] = await db.db
+        .select()
+        .from(schema.pullRequestAttempts)
+        .where(eq(schema.pullRequestAttempts.id, attempt!.id));
+      await cleanup(chain.userId);
+      return { attempt: updated!, repo, logged: lines };
+    }
+
+    function expectNothingPublished(repo: Awaited<ReturnType<typeof publishWith>>['repo']) {
+      expect(repo.blobs.size).toBe(0);
+      expect(repo.refs.size).toBe(1);
+      expect(repo.prs).toHaveLength(0);
+    }
+
+    it.each<[string, (manifest: VerificationManifest) => unknown]>([
+      // The shape of the two rows left in the development database by an
+      // earlier API test: only `version` and `patch`, here with a correct hash.
+      ['only version and patch', ({ version, patch }) => ({ version, patch })],
+      ['a newer version', (manifest) => ({ ...manifest, version: 2 })],
+      ['not an object', () => 'customer-secret'],
+      ['nothing saved', () => null],
+    ])(
+      'publishes nothing when the verification record cannot be read: %s',
+      async (_name, brokenManifest) => {
+        const { attempt, repo, logged } = await publishWith({ brokenManifest });
+        expect(attempt).toMatchObject({
+          status: 'REFUSED',
+          failureCategory: 'POLICY_REFUSAL',
+          failureReason: expect.stringMatching(/record cannot be read.*verify the fix again/i),
+        });
+        expectNothingPublished(repo);
+        expect(logged).toEqual([expect.stringContaining(attempt.id)]);
+        expect(logged[0]).toContain('unreadableFields');
+        expect(logged[0]).not.toContain('customer-secret');
+      },
+    );
+
+    it.each<[string, unknown]>([
+      ['none saved', null],
+      ['an empty list', []],
+      ['a check that is null', [null]],
+      ['a check with no result', [{ name: 'customer-secret', detail: 'customer-secret' }]],
+      ['not a list', 'customer-secret'],
+    ])(
+      'publishes nothing without readable check results: %s',
+      async (_name, postconditionResult) => {
+        const { attempt, repo, logged } = await publishWith({ postconditionResult });
+        expect(attempt).toMatchObject({
+          status: 'REFUSED',
+          failureCategory: 'POLICY_REFUSAL',
+          failureReason: expect.stringMatching(/check results.*prepare the fix again/i),
+        });
+        expectNothingPublished(repo);
+        expect(logged).toEqual([expect.stringContaining(attempt.id)]);
+        expect(logged[0]).toContain('unreadableFields');
+        expect(logged[0]).not.toContain('customer-secret');
+      },
+    );
   });
 });

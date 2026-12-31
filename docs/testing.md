@@ -131,8 +131,8 @@ api-version}.test.ts`): manifest/workspace discovery, declared-range vs.
 rule)`, so one rule's fixture matrix is sufficient to cover it.
 - **The impact benchmark is a CI-enforced safety gate, not just a manual
   report** (CURRENT): `apps/api/src/benchmark/__tests__/safety-gate.test.ts`
-  runs the full hand-labelled corpus (`apps/api/src/benchmark/cases/` — 44
-  control cases; 26 realistic cases under `cases/realistic/`, shaped like
+  runs the full hand-labelled corpus (`apps/api/src/benchmark/cases/` — 50
+  control cases; 27 realistic cases under `cases/realistic/`, shaped like
   ordinary production TypeScript rather than around the analyser's own
   capabilities, prioritizing the two rules whose predicates depend on the
   awaited-property/literal analysis path; 3 historical cases under
@@ -141,7 +141,8 @@ rule)`, so one rule's fixture matrix is sufficient to cover it.
   real Stripe migration -- the one corpus not authored by the analyser's
   own author at all) through the real production pipeline inside `pnpm
 test`, asserting `falseNotAffectedSafetyFailures === 0` and
-  `unsafeCertaintyCount === 0` across the combined corpus, plus dedicated
+  `unsafeCertaintyCount === 0` across the combined corpus, no false positives
+  and every labelled finding count and location, plus dedicated
   assertions that the realistic corpus alone is present, meaningfully
   sized, and meets that same bar, and that the historical corpus alone is
   present with zero false-`NOT_AFFECTED` failures -- the single most
@@ -164,9 +165,17 @@ test`, asserting `falseNotAffectedSafetyFailures === 0` and
 
 ### Test isolation
 
-- Each PostgreSQL integration test that writes data uses a unique key
-  (`crypto.randomUUID()`) and deletes what it inserted, so tests can run
-  against a shared local database without colliding.
+- `apps/api` and `apps/worker` each run against their own database
+  (`patchwork_test_api`, `patchwork_test_worker`) on the server in
+  `DATABASE_URL`. It is dropped, recreated and migrated at the start of every
+  run, so the database user must be allowed to create databases. Claiming a job takes the
+  oldest `PENDING` row in the whole table, so suites sharing one database take
+  each other's jobs, and a job left by a failed run breaks the next one. The
+  helper is `packages/db/src/testing.ts`. It refuses to empty anything except
+  those exact databases on `localhost`, so a `DATABASE_URL` that points at
+  another machine stops the run before any test starts.
+- Within a suite, each integration test that writes data uses unique ids and
+  deletes what it inserted, so its files can run at the same time.
 - Migrations are idempotent (`drizzle-orm`'s migrator tracks applied
   migrations in the database), so running them in `beforeAll` on every test
   run is safe.
@@ -231,7 +240,7 @@ separate from it (`apps/api/src/remediation/__tests__/`, not
 `apps/api/src/benchmark/`) — remediation success is never folded into the
 impact benchmark's precision/recall metrics, so "impact detected
 correctly" and "patch generated correctly" stay distinguishable numbers,
-never conflated into one. Two layers:
+never conflated into one. Three layers:
 
 - **`invoice-subscription-to-parent.test.ts`** — pure unit tests against
   the recipe's `transformFile`/`checkPostconditions` directly (no DB, no
@@ -245,6 +254,9 @@ never conflated into one. Two layers:
   ternary, nullish coalescing, object-literal value position, ...) that
   motivated the `?? null` correction — see
   [impact-analysis.md](impact-analysis.md#remediation).
+- **`round-trip.test.ts`** — analyse affected code, generate the patch, apply
+  its diff, analyse again: the result must not be `AFFECTED` and the patched
+  files must have no syntax errors.
 - **`generate.test.ts`** — the orchestration layer against a faked GitHub
   archive: precondition refusals (non-AFFECTED, unsupported rule, no
   findings, forbidden path) before any download happens, `FAILED` on

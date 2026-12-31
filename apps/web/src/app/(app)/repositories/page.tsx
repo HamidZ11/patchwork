@@ -1,5 +1,6 @@
 import Link from 'next/link';
 import { ArrowRight, Lock, X } from 'lucide-react';
+import { AccessUnconfirmed } from '@/components/access-unconfirmed';
 import { buttonVariantClassName } from '@/components/button-styles';
 import { ErrorBanner } from '@/components/error-banner';
 import { apiFetch, API_URL } from '@/lib/api';
@@ -14,6 +15,7 @@ import {
   latestAnalysis,
   parseChange,
   parseView,
+  pendingLabel,
   verdictDetail,
   type IndexRow,
   type IndexView,
@@ -258,7 +260,7 @@ function PendingRow({ row, showOwner }: { row: IndexRow; showOwner: boolean }) {
       <div className="min-w-0">
         <RepoLink row={row} showOwner={showOwner} />
         <p className="mt-0.5 text-ui text-fg-tertiary md:hidden">
-          <span className={VERDICT_TONE[row.state.kind]}>{IMPACT_STATE_LABEL[row.state.kind]}</span>
+          <span className={VERDICT_TONE[row.state.kind]}>{pendingLabel(row)}</span>
           {row.analysed && (
             <>
               <span aria-hidden="true"> · </span>
@@ -268,7 +270,7 @@ function PendingRow({ row, showOwner }: { row: IndexRow; showOwner: boolean }) {
         </p>
       </div>
       <span className={`hidden text-ui md:block ${VERDICT_TONE[row.state.kind]}`}>
-        {IMPACT_STATE_LABEL[row.state.kind]}
+        {pendingLabel(row)}
       </span>
       <When row={row} className="hidden text-ui text-fg-tertiary tabular-nums md:block" />
       <div className="flex justify-end">
@@ -500,6 +502,7 @@ export default async function RepositoriesPage({
 
   // A failed list request is not an empty estate: saying "connect your first
   // repository" here would claim something the API never said.
+  if (reposResponse.status === 503) return <AccessUnconfirmed />;
   if (!reposResponse.ok) {
     return (
       <main className={MAIN}>

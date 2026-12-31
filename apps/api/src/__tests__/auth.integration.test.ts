@@ -2,6 +2,7 @@ import { afterAll, describe, expect, it } from 'vitest';
 import { eq } from 'drizzle-orm';
 import { loadEnv } from '@patchwork/config';
 import { createDbClient, schema, type DbClient } from '@patchwork/db';
+import type { UserAccessToken } from '@patchwork/github';
 import { buildApp } from '../app.js';
 import { fakeGitHubClient, testAppDeps, uniqueGithubId as uniqueGithubUserId } from './fixtures.js';
 
@@ -28,7 +29,7 @@ describe('GET /auth/github/callback (real database)', () => {
   it('upserts a user, creates a session, and redirects to /repositories', async () => {
     const githubUserId = uniqueGithubUserId();
     const githubClient = fakeGitHubClient({
-      exchangeOAuthCode: async () => 'fake-user-token',
+      exchangeOAuthCode: async () => 'fake-user-token' as UserAccessToken,
       getAuthenticatedUser: async () => ({ id: githubUserId, login: 'octocat', avatarUrl: null }),
     });
     const app = buildApp(testAppDeps({ db, githubClient, webAppUrl: 'http://localhost:3000' }));
@@ -59,10 +60,57 @@ describe('GET /auth/github/callback (real database)', () => {
     await db.db.delete(schema.users).where(eq(schema.users.githubUserId, githubUserId));
   });
 
+  // The install flow reuses this callback for its confirmation leg and
+  // leaves two short-lived cookies behind if it is abandoned. A sign-in must
+  // be decided by the sign-in state alone: it still signs in, and it never
+  // connects the pending installation.
+  it('signs in normally when cookies from an abandoned install confirmation are still present', async () => {
+    const githubUserId = uniqueGithubUserId();
+    const pendingInstallationId = uniqueGithubUserId();
+    const githubClient = fakeGitHubClient({
+      exchangeOAuthCode: async () => 'fake-user-token' as UserAccessToken,
+      getAuthenticatedUser: async () => ({ id: githubUserId, login: 'octocat', avatarUrl: null }),
+      // GitHub lists no installation for this user, so the pending one could
+      // only be connected by trusting the leftover cookie.
+      listUserInstallationIds: async () => [],
+    });
+    const app = buildApp(testAppDeps({ db, githubClient, webAppUrl: 'http://localhost:3000' }));
+
+    const login = await app.inject({ method: 'GET', url: '/auth/github/login' });
+    const stateCookie = extractCookie(login.headers['set-cookie'], 'gh_oauth_state');
+    const state = new URL(login.headers.location as string).searchParams.get('state');
+
+    const response = await app.inject({
+      method: 'GET',
+      url: `/auth/github/callback?code=somecode&state=${state}`,
+      headers: {
+        cookie: [
+          `gh_oauth_state=${stateCookie}`,
+          'gh_install_confirm_state=state-from-an-abandoned-install',
+          `gh_pending_installation=${pendingInstallationId}`,
+        ].join('; '),
+      },
+    });
+
+    try {
+      expect(response.statusCode).toBe(302);
+      expect(response.headers.location).toBe('http://localhost:3000/repositories');
+      expect(extractCookie(response.headers['set-cookie'], 'patchwork_session')).toBeTruthy();
+
+      const rows = await db.db
+        .select()
+        .from(schema.githubInstallations)
+        .where(eq(schema.githubInstallations.githubInstallationId, pendingInstallationId));
+      expect(rows).toEqual([]);
+    } finally {
+      await db.db.delete(schema.users).where(eq(schema.users.githubUserId, githubUserId));
+    }
+  });
+
   it('upserting the same GitHub user twice results in one user row (idempotent login)', async () => {
     const githubUserId = uniqueGithubUserId();
     const githubClient = fakeGitHubClient({
-      exchangeOAuthCode: async () => 'fake-user-token',
+      exchangeOAuthCode: async () => 'fake-user-token' as UserAccessToken,
       getAuthenticatedUser: async () => ({ id: githubUserId, login: 'octocat', avatarUrl: null }),
     });
     const app = buildApp(testAppDeps({ db, githubClient }));
@@ -96,7 +144,7 @@ describe('GET /auth/github/callback (real database)', () => {
   it('sets the session cookie without Secure under a development-like cookie policy', async () => {
     const githubUserId = uniqueGithubUserId();
     const githubClient = fakeGitHubClient({
-      exchangeOAuthCode: async () => 'fake-user-token',
+      exchangeOAuthCode: async () => 'fake-user-token' as UserAccessToken,
       getAuthenticatedUser: async () => ({ id: githubUserId, login: 'octocat', avatarUrl: null }),
     });
     const app = buildApp(
@@ -126,7 +174,7 @@ describe('GET /auth/github/callback (real database)', () => {
   it('sets the session cookie with Secure under a production-like cookie policy', async () => {
     const githubUserId = uniqueGithubUserId();
     const githubClient = fakeGitHubClient({
-      exchangeOAuthCode: async () => 'fake-user-token',
+      exchangeOAuthCode: async () => 'fake-user-token' as UserAccessToken,
       getAuthenticatedUser: async () => ({ id: githubUserId, login: 'octocat', avatarUrl: null }),
     });
     const app = buildApp(

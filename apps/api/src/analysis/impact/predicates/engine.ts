@@ -1,6 +1,6 @@
 import ts from 'typescript';
 import type { ExtractedFile } from '../../archive.js';
-import { nearestWorkspaceFor, workspacePathOf } from '../../evidence/manifests.js';
+import { isManifest, nearestWorkspaceFor, workspacePathOf } from '../../evidence/manifests.js';
 import { STRIPE_TYPE_STUB_CONTENT, STRIPE_TYPE_STUB_PATH } from '../stripe-type-stub.js';
 import type { Finding } from '../types.js';
 
@@ -17,6 +17,21 @@ export const TSCONFIG_BASENAME_PATTERN = /^tsconfig(\.[\w-]+)?\.json$/;
  * ambiguity contract.
  */
 export const UNRESOLVABLE_TYPE_FLAGS = ts.TypeFlags.Any | ts.TypeFlags.Unknown;
+
+/**
+ * Is `symbol` the member the trusted stub declares on `interfaceName`?
+ * "Declared somewhere in the stub" is not enough: the stub declares both
+ * `StripeInvoice.subscription`, which was removed, and the
+ * `StripeInvoiceSubscriptionDetails.subscription` that replaced it.
+ */
+export function isDeclaredOnStubInterface(symbol: ts.Symbol, interfaceName: string): boolean {
+  return (symbol.declarations ?? []).some(
+    (declaration) =>
+      declaration.getSourceFile().fileName === STRIPE_TYPE_STUB_PATH &&
+      ts.isInterfaceDeclaration(declaration.parent) &&
+      declaration.parent.name.text === interfaceName,
+  );
+}
 
 export interface AmbiguousReference {
   sourceFile: string;
@@ -179,9 +194,7 @@ export function scanFilesWithVisitor(
   const tsconfigFiles = files.filter((file) =>
     TSCONFIG_BASENAME_PATTERN.test(file.path.split('/').pop() ?? ''),
   );
-  const workspaceDirs = files
-    .filter((file) => file.path === 'package.json' || file.path.endsWith('/package.json'))
-    .map((file) => workspacePathOf(file.path));
+  const workspaceDirs = files.filter(isManifest).map((file) => workspacePathOf(file.path));
   if (workspaceDirs.length === 0) workspaceDirs.push('');
 
   const results = new Map<string, PredicateScanResult>();
