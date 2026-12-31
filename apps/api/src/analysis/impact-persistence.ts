@@ -445,10 +445,12 @@ export interface LatestImpactAssessmentSummary {
  * Multiple rules can now exist, so each run may have several assessments
  * (one per rule) -- (analysis_run_id, rule_version_id) uniqueness still
  * guarantees at most one assessment per (run, rule) pair, but not per run.
+ * `unreadableRunIds` are the runs whose saved evidence could not be read.
  */
 export async function getImpactAssessmentsForAnalysisRuns(
   db: Database,
   analysisRunIds: string[],
+  unreadableRunIds: ReadonlySet<string>,
 ): Promise<Map<string, LatestImpactAssessmentSummary[]>> {
   if (analysisRunIds.length === 0) return new Map();
 
@@ -494,12 +496,13 @@ export async function getImpactAssessmentsForAnalysisRuns(
   const result = new Map<string, LatestImpactAssessmentSummary[]>();
   for (const row of assessmentRows) {
     const list = result.get(row.analysisRunId) ?? [];
-    list.push({
+    const summary = {
       providerChangeTitle: row.providerChangeTitle,
       status: row.status,
       reason: row.reason,
       findings: findingsByAssessment.get(row.id) ?? [],
-    });
+    };
+    list.push(unreadableRunIds.has(row.analysisRunId) ? withoutEvidence(summary) : summary);
     result.set(row.analysisRunId, list);
   }
   return result;

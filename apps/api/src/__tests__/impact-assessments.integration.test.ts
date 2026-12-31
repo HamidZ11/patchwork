@@ -525,6 +525,42 @@ describe('impact assessments (real database)', () => {
 
       await cleanupUser(userId);
     });
+
+    it.each(broken)('the repository list loads and says so: %s', async (_name, evidence) => {
+      const { cookie, userId, repositoryId, analysisRunId, app, logged } =
+        await assessedThenBroken(evidence);
+      const { repositoryId: neverAnalysed } = await connectRepository(userId);
+
+      const response = await app.inject({
+        method: 'GET',
+        url: '/repositories',
+        headers: { cookie },
+      });
+
+      expect(response.statusCode).toBe(200);
+      const { repositories } = response.json() as {
+        repositories: {
+          id: string;
+          latestAnalysis: {
+            stripe: unknown;
+            evidenceUnreadable: boolean;
+            latestImpactAssessments: { status: string }[];
+          } | null;
+        }[];
+      };
+      expect(repositories.map((repo) => repo.id).sort()).toEqual(
+        [repositoryId, neverAnalysed].sort(),
+      );
+      const latest = repositories.find((repo) => repo.id === repositoryId)?.latestAnalysis;
+      expect(latest).toMatchObject({ stripe: null, evidenceUnreadable: true });
+      const statuses = latest?.latestImpactAssessments.map((assessment) => assessment.status);
+      expect(statuses).toContain('AFFECTED');
+      expect(statuses).not.toContain('NOT_AFFECTED');
+      expect(logged).toEqual([expect.stringContaining(analysisRunId)]);
+      expect(logged[0]).not.toContain('customer-secret');
+
+      await cleanupUser(userId);
+    });
   });
 
   it('upserting the ProviderChange/RuleVersion definition twice converges to one row each', async () => {

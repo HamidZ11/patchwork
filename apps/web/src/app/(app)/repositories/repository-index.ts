@@ -9,6 +9,7 @@ import {
   computeImpactState,
   formatAbsoluteTime,
   formatRelativeTime,
+  IMPACT_STATE_LABEL,
   IMPACT_STATE_PRIORITY,
   type AssessmentStatus,
   type ImpactState,
@@ -45,6 +46,8 @@ export interface IndexRow {
   state: ImpactState;
   group: IndexGroup;
   sdk: { version: string; declared: boolean } | null;
+  /** The saved evidence behind the latest analysis could not be read. */
+  unreadable: boolean;
   sha: string | null;
   analysed: { iso: string; relative: string; absolute: string } | null;
   assessedCount: number;
@@ -123,6 +126,7 @@ export function buildRepositoryIndex(
             declared: analysis.stripe.resolvedVersion === null,
           }
         : null,
+      unreadable: analysis?.evidenceUnreadable ?? false,
       sha: analysis ? analysis.commitSha.slice(0, 7) : null,
       analysed: when
         ? {
@@ -173,9 +177,20 @@ function affectedCount(state: ImpactState): number {
   return state.kind === 'affected' ? state.affectedCount : 0;
 }
 
-/** The short line under a verdict. Counts only what the evidence supports:
- * a usage count exists only for confirmed (AFFECTED) changes. */
+/** The status word for a repository without a verdict. */
+export function pendingLabel(row: IndexRow): string {
+  return row.unreadable ? 'Cannot be read' : IMPACT_STATE_LABEL[row.state.kind];
+}
+
+/** The short line under a verdict. */
 export function verdictDetail(row: IndexRow): string {
+  const detail = verdictCounts(row);
+  return row.unreadable ? `${detail} · saved analysis cannot be read` : detail;
+}
+
+/** Counts only what the evidence supports: a usage count exists only for
+ * confirmed (AFFECTED) changes. */
+function verdictCounts(row: IndexRow): string {
   switch (row.state.kind) {
     // The verdict word beside this says "Affected" (proven) or "Uncertain";
     // an uncertain change is called unresolved so the two never read as

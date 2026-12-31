@@ -219,23 +219,35 @@ export function registerGitHubRoutes(app: FastifyInstance, deps: GitHubRoutesDep
       deps.db,
       repositories.map((repo) => repo.id),
     );
+    const latestAnalyses = [...latestAnalysisByRepo.values()];
+    const unreadableRunIds = new Set<string>();
+    for (const { analysisRunId, unreadableEvidenceFields } of latestAnalyses) {
+      if (!unreadableEvidenceFields) continue;
+      unreadableRunIds.add(analysisRunId);
+      request.log.error(
+        { analysisRunId, unreadableFields: unreadableEvidenceFields },
+        'saved stripe evidence could not be read',
+      );
+    }
     const latestImpactAssessmentByRun = await getImpactAssessmentsForAnalysisRuns(
       deps.db,
-      [...latestAnalysisByRepo.values()].map((analysis) => analysis.analysisRunId),
+      latestAnalyses.map((analysis) => analysis.analysisRunId),
+      unreadableRunIds,
     );
 
     return {
       repositories: repositories.map((repo) => {
-        const latestAnalysis = latestAnalysisByRepo.get(repo.id) ?? null;
+        const latest = latestAnalysisByRepo.get(repo.id);
+        if (!latest) return { ...repo, latestAnalysis: null };
+        const { unreadableEvidenceFields, ...latestAnalysis } = latest;
         return {
           ...repo,
-          latestAnalysis: latestAnalysis
-            ? {
-                ...latestAnalysis,
-                latestImpactAssessments:
-                  latestImpactAssessmentByRun.get(latestAnalysis.analysisRunId) ?? [],
-              }
-            : null,
+          latestAnalysis: {
+            ...latestAnalysis,
+            evidenceUnreadable: unreadableEvidenceFields !== null,
+            latestImpactAssessments:
+              latestImpactAssessmentByRun.get(latestAnalysis.analysisRunId) ?? [],
+          },
         };
       }),
     };

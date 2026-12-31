@@ -1,8 +1,11 @@
 import { and, desc, eq, inArray } from 'drizzle-orm';
 import { schema, type Database } from '@patchwork/db';
 import { repositoryAccessibleTo } from '../github/repository-access.js';
-import type { StripeEvidence } from './evidence/types.js';
-import { STRIPE_EVIDENCE_SCHEMA_VERSION } from './evidence/types.js';
+import {
+  readSavedEvidence,
+  STRIPE_EVIDENCE_SCHEMA_VERSION,
+  type StripeEvidence,
+} from './evidence/types.js';
 
 export interface RepositoryForAnalysis {
   id: string;
@@ -163,6 +166,9 @@ export interface LatestAnalysis {
   startedAt: Date;
   completedAt: Date | null;
   stripe: LatestAnalysisStripeSummary | null;
+  /** Set when the saved evidence could not be read: which fields, for the log.
+   * `stripe` is then null because it is unknown, not because there is none. */
+  unreadableEvidenceFields: string[] | null;
 }
 
 /**
@@ -206,9 +212,8 @@ export async function getLatestAnalysisForRepositories(
   for (const row of rows) {
     if (latest.has(row.repositoryId)) continue;
 
-    // eslint-disable-next-line no-restricted-syntax -- known gap: stored JSON still read without parsing it
-    const evidence = row.evidence as StripeEvidence | null;
-    const firstSdk = evidence?.installedSdks[0];
+    const evidence = readSavedEvidence(row.status, row.evidence);
+    const firstSdk = evidence?.readable ? evidence.value.installedSdks[0] : undefined;
 
     latest.set(row.repositoryId, {
       analysisRunId: row.analysisRunId,
@@ -223,6 +228,7 @@ export async function getLatestAnalysisForRepositories(
             workspacePath: firstSdk.workspacePath,
           }
         : null,
+      unreadableEvidenceFields: evidence?.readable === false ? evidence.unreadableFields : null,
     });
   }
   return latest;

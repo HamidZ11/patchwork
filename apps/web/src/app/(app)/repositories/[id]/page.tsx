@@ -3,7 +3,7 @@ import { notFound } from 'next/navigation';
 import { ArrowLeft, ArrowRight, Lock } from 'lucide-react';
 import { AccessUnconfirmed } from '@/components/access-unconfirmed';
 import { buttonVariantClassName } from '@/components/button-styles';
-import { ErrorBanner } from '@/components/error-banner';
+import { ErrorBanner, WarningNotice } from '@/components/error-banner';
 import { FormSubmitButton } from '@/components/form-submit-button';
 import { apiFetch } from '@/lib/api';
 import { analyseRepository } from '../actions';
@@ -328,6 +328,8 @@ function Snapshot({ analysis }: { analysis: LatestAnalysis | null }) {
             <span className="font-sans text-fg-tertiary"> declared</span>
           )}
         </>
+      ) : analysis.evidenceUnreadable ? (
+        'Could not be read'
       ) : analysis.status === 'completed' ? (
         'Not detected'
       ) : (
@@ -440,6 +442,15 @@ export default async function RepositoryPage({
       {error && (
         <div className="mt-6">
           <ErrorBanner code={error} />
+        </div>
+      )}
+
+      {analysis?.evidenceUnreadable && (
+        <div className="mt-6">
+          <WarningNotice>
+            Part of the saved analysis cannot be read. Choose “
+            {hasVerdict(state) ? 'Re-analyse' : 'Retry analysis'}” to replace it.
+          </WarningNotice>
         </div>
       )}
 

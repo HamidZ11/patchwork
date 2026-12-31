@@ -6,6 +6,7 @@ import {
   latestAnalysis,
   parseChange,
   parseView,
+  pendingLabel,
   verdictDetail,
 } from '../repository-index';
 import type {
@@ -53,6 +54,7 @@ function repo(
             startedAt: '2026-10-06T10:00:00.000Z',
             completedAt: '2026-10-06T10:01:00.000Z',
             stripe: { resolvedVersion: '18.5.0', declaredRange: '^18.0.0', workspacePath: '.' },
+            evidenceUnreadable: false,
             latestImpactAssessments: [],
             ...analysis,
           },
@@ -248,5 +250,29 @@ describe('filtering', () => {
   it('reports the most recent analysis across the estate', () => {
     expect(latestAnalysis(index.rows)?.iso).toBe('2026-10-06T10:01:00.000Z');
     expect(latestAnalysis([])).toBeNull();
+  });
+});
+
+describe('a repository whose saved analysis cannot be read', () => {
+  const detail = (status: AssessmentStatus) =>
+    verdictDetail(
+      buildRepositoryIndex([
+        repo('broken', {
+          stripe: null,
+          evidenceUnreadable: true,
+          latestImpactAssessments: [assessment('A', status, 1)],
+        }),
+      ]).rows[0]!,
+    );
+
+  it.each(['AFFECTED', 'UNCERTAIN'] as const)('says so beside the verdict: %s', (status) => {
+    expect(detail(status)).toMatch(/ · saved analysis cannot be read$/);
+  });
+
+  it('says so in place of "Not assessed" when there is no verdict', () => {
+    const [row] = buildRepositoryIndex([
+      repo('broken', { stripe: null, evidenceUnreadable: true }),
+    ]).rows;
+    expect(pendingLabel(row!)).toBe('Cannot be read');
   });
 });

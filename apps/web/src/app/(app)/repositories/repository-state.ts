@@ -37,6 +37,9 @@ export interface LatestAnalysis {
   startedAt: string;
   completedAt: string | null;
   stripe: LatestAnalysisStripeSummary | null;
+  /** The saved evidence could not be read: a null `stripe` is then unknown,
+   * not "no Stripe found". */
+  evidenceUnreadable: boolean;
   latestImpactAssessments: LatestImpactAssessment[];
 }
 
