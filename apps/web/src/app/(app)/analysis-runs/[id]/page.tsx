@@ -2861,6 +2861,8 @@ export default async function AnalysisRunPage({
     (a, b) =>
       STATUS_ORDER[a.status] - STATUS_ORDER[b.status] || labelOrder(a).localeCompare(labelOrder(b)),
   );
+  const shows = (status: AssessmentDetail['status']) =>
+    assessments.some((assessment) => assessment.status === status);
   const installedSdks = analysisRun.evidence?.installedSdks ?? [];
   const repositoryHref = repository
     ? `/repositories/${encodeURIComponent(repository.id)}`
@@ -2933,8 +2935,11 @@ export default async function AnalysisRunPage({
       {analysisRun.evidenceUnreadable && (
         <div className="mt-6 flex flex-col items-start gap-3">
           <WarningNotice>
-            The saved Stripe details for this analysis cannot be read, so results that relied on
-            them are shown as uncertain. Open the repository to analyse it again.
+            The saved Stripe details for this analysis cannot be read.
+            {shows('UNCERTAIN') && ' “Not affected” results now show as Uncertain.'}
+            {shows('AFFECTED') &&
+              ' “Affected” results were saved earlier and cannot be rechecked.'}{' '}
+            Open the repository to analyse it again.
           </WarningNotice>
           {openRepositoryLink}
         </div>

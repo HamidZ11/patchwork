@@ -69,6 +69,21 @@ describe('a report whose saved Stripe details cannot be read', () => {
     expect(screen.getByRole('link', { name }).getAttribute('href')).toBe(href);
   });
 
+  // The API already shows a "Not affected" result as UNCERTAIN here, and keeps
+  // an AFFECTED one. The notice may only describe results that are on screen.
+  it.each([
+    ['AFFECTED', false, true],
+    ['UNCERTAIN', true, false],
+  ])('describes only the results on screen: %s', async (status, uncertain, affected) => {
+    await renderReport({ run: { evidenceUnreadable: true }, assessment: { status } });
+    const notice = screen.getByText(/saved Stripe details .*cannot be read/i).textContent;
+    expect(/“Not affected” results now show as Uncertain/.test(notice!)).toBe(uncertain);
+    expect(/“Affected” results were saved earlier and cannot be rechecked/.test(notice!)).toBe(
+      affected,
+    );
+    expect(notice).not.toMatch(/relied on them/);
+  });
+
   it('does not offer an AI explanation of evidence that cannot be read', async () => {
     await renderReport({ run: { evidenceUnreadable: true } });
     expect(screen.queryByRole('button', { name: /explain/i })).toBeNull();
