@@ -7,10 +7,14 @@ import { z } from 'zod';
  * ignored; a missing or wrong one makes the whole value unreadable.
  */
 
-/** `patch_attempts.postcondition_result`: the checks run on a prepared fix. */
-export const postconditionChecksSchema = z.array(
-  z.object({ name: z.string(), passed: z.boolean(), detail: z.string() }),
-);
+/**
+ * `patch_attempts.postcondition_result`: the checks run on a prepared fix.
+ * Preparing a fix always saves at least one per changed file, so an empty
+ * list is a lost result, not a fix that needed no checks.
+ */
+export const postconditionChecksSchema = z
+  .array(z.object({ name: z.string(), passed: z.boolean(), detail: z.string() }))
+  .min(1);
 export type PostconditionCheck = z.infer<typeof postconditionChecksSchema>[number];
 
 const commandSchema = z.object({ executable: z.string(), args: z.array(z.string()) });

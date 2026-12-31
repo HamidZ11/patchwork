@@ -235,7 +235,9 @@ async function reportAfter(response: Response, analysisRunId: string): Promise<s
   if (response.status === 409) {
     const body: unknown = await response.json().catch(() => null);
     const code = body && typeof body === 'object' && 'code' in body ? body.code : null;
-    if (code === 'verification_unreadable') return `${report}?error=${code}`;
+    if (code === 'verification_unreadable' || code === 'fix_checks_unreadable') {
+      return `${report}?error=${code}`;
+    }
   }
   return report;
 }

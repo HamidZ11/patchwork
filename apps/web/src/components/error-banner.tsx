@@ -13,6 +13,8 @@ const ERROR_MESSAGES: Record<string, string> = {
     'That needs write access to the repository on GitHub, which your account does not have right now, so nothing was started.',
   verification_unreadable:
     'The saved verification record cannot be read, so nothing was published. Use “Verify again” to replace it.',
+  fix_checks_unreadable:
+    'The saved check results for this fix cannot be read, so nothing was published. Use “Prepare fix again”, then verify it.',
   analysis_failed: 'Something went wrong analysing that repository. Please try again.',
   impact_assessment_failed:
     'The repository was analysed, but checking Stripe impact failed. Try analysing again.',

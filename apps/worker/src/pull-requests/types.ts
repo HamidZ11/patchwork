@@ -22,7 +22,8 @@ export interface PublishContext {
   diff: string | null;
   changedFiles: string[];
   transformationKind: string;
-  postconditionChecks: { name: string; passed: boolean }[];
+  /** The checks run on the prepared fix, or null if none were saved or they cannot be read. */
+  postconditionChecks: { name: string; passed: boolean }[] | null;
   verificationRunId: string;
   verificationRunStatus: string;
   /** The hash of the diff that was verified, or null if the saved record of it cannot be read. */
@@ -54,7 +55,7 @@ export interface PublishContext {
 /** Saved JSON that could not be read while loading a PublishContext: what it
  * was and which fields stopped it, never what it held. */
 export interface UnreadableRecord {
-  record: 'verification record';
+  record: 'verification record' | 'check results';
   unreadableFields: string[];
 }
 

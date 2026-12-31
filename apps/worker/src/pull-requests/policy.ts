@@ -58,7 +58,8 @@ export function derivePrBody(
 ): string {
   const findingsList = context.changedFiles.map((file) => `- ${file}`).join('\n');
 
-  const staticChecks = context.postconditionChecks
+  // Never null here: run.ts refuses to publish without check results.
+  const staticChecks = (context.postconditionChecks ?? [])
     .map((check) => `${check.passed ? '✓' : '✗'} ${check.name}`)
     .join('\n');
 

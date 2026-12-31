@@ -61,6 +61,20 @@ export function registerPullRequestAttemptsRoutes(
       if (eligibility.kind === 'refused') {
         return reply.status(409).send({ error: 'Conflict', message: eligibility.reason });
       }
+      if (eligibility.kind === 'fix_checks_unreadable') {
+        request.log.error(
+          {
+            patchAttemptId: verificationRun.patchAttemptId,
+            unreadableFields: eligibility.unreadableFields,
+          },
+          'saved check results could not be read',
+        );
+        return reply.status(409).send({
+          error: 'Conflict',
+          code: eligibility.kind,
+          message: 'The saved check results for this fix cannot be read. Prepare the fix again.',
+        });
+      }
       if (eligibility.kind === 'verification_unreadable') {
         request.log.error(
           {

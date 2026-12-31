@@ -2,8 +2,10 @@ import { createHash } from 'node:crypto';
 import { and, desc, eq, inArray, ne } from 'drizzle-orm';
 import { schema, type Database } from '@patchwork/db';
 import {
+  postconditionChecksSchema,
   readStoredJson,
   verificationManifestSchema,
+  type PostconditionCheck,
   type StoredJson,
   type VerificationManifest,
 } from '@patchwork/db/stored-json';
@@ -30,6 +32,7 @@ export interface VerificationRunForPublish {
   diff: string | null;
   changedFiles: string[];
   manifest: StoredJson<VerificationManifest>;
+  postconditionChecks: StoredJson<PostconditionCheck[]>;
   repositoryOwner: string;
   repositoryName: string;
   githubInstallationId: number;
@@ -58,6 +61,7 @@ export async function getVerificationRunForPublish(
       patchAttemptStatus: schema.patchAttempts.status,
       diff: schema.patchAttempts.diff,
       changedFiles: schema.patchAttempts.changedFiles,
+      postconditionResult: schema.patchAttempts.postconditionResult,
       repositoryOwner: schema.repositories.owner,
       repositoryName: schema.repositories.name,
       githubInstallationId: schema.githubInstallations.githubInstallationId,
@@ -103,6 +107,7 @@ export async function getVerificationRunForPublish(
     diff: row.diff,
     changedFiles: row.changedFiles,
     manifest: readStoredJson(verificationManifestSchema, row.manifest),
+    postconditionChecks: readStoredJson(postconditionChecksSchema, row.postconditionResult),
     repositoryOwner: row.repositoryOwner,
     repositoryName: row.repositoryName,
     githubInstallationId: row.githubInstallationId,
@@ -123,7 +128,10 @@ export function checkOfflineEligibility(row: VerificationRunForPublish):
   | { kind: 'refused'; reason: string }
   /** The record of what was verified cannot be read, so nothing proves this
    * diff is the one that passed. */
-  | { kind: 'verification_unreadable'; unreadableFields: string[] } {
+  | { kind: 'verification_unreadable'; unreadableFields: string[] }
+  /** The checks run on this fix are missing or cannot be read. Verifying it
+   * again would not bring them back, so this is reported first. */
+  | { kind: 'fix_checks_unreadable'; unreadableFields: string[] } {
   if (row.patchAttemptStatus !== 'GENERATED') {
     return {
       kind: 'refused',
@@ -138,6 +146,12 @@ export function checkOfflineEligibility(row: VerificationRunForPublish):
   }
   if (!row.diff || row.changedFiles.length === 0) {
     return { kind: 'refused', reason: 'Patch attempt has no diff to publish.' };
+  }
+  if (!row.postconditionChecks.readable) {
+    return {
+      kind: 'fix_checks_unreadable',
+      unreadableFields: row.postconditionChecks.unreadableFields,
+    };
   }
   if (!row.manifest.readable) {
     return {

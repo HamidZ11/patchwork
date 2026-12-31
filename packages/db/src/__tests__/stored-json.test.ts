@@ -61,7 +61,7 @@ describe('postconditionChecksSchema', () => {
     expect(postconditionChecksSchema.safeParse([without(checks[0]!, field)]).success).toBe(false);
   });
 
-  it.each([[null], ['text'], [[null]], [[{ ...checks[0], passed: 'false' }]]])(
+  it.each([[null], [[]], ['text'], [[null]], [[{ ...checks[0], passed: 'false' }]]])(
     'refuses %j',
     (stored) => {
       expect(postconditionChecksSchema.safeParse(stored).success).toBe(false);

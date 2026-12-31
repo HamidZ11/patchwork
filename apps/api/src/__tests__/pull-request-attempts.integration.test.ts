@@ -410,6 +410,50 @@ describe('pull request attempts (real database)', () => {
     });
   });
 
+  describe('when the saved check results of the fix cannot be read', () => {
+    const unreadable: [string, unknown][] = [
+      ['none saved', null],
+      ['an empty list', []],
+      ['a check that is null', [null]],
+      ['not a list', 'customer-secret'],
+    ];
+
+    it.each(unreadable)('refuses to publish: %s', async (_name, postconditionResult) => {
+      const { cookie, userId } = await createAuthenticatedUser();
+      const { repositoryId } = await connectRepository(userId);
+      const { patchAttemptId, diff } = await createGeneratedPatchAttempt(cookie, repositoryId);
+      const verificationRunId = await seedVerificationRun(patchAttemptId, {
+        manifest: manifestFor(patchAttemptId, diff),
+      });
+      await db.db
+        .update(schema.patchAttempts)
+        .set({ postconditionResult })
+        .where(eq(schema.patchAttempts.id, patchAttemptId));
+      const app = buildApp(testAppDeps({ db, githubClient: fakeGitHubClient(everyoneCanWrite) }));
+      const logged = captureErrorLogs(app);
+
+      const response = await app.inject({
+        method: 'POST',
+        url: `/verification-runs/${verificationRunId}/pull-requests`,
+        headers: { cookie },
+      });
+
+      expect(response.statusCode).toBe(409);
+      expect(response.json()).toMatchObject({
+        code: 'fix_checks_unreadable',
+        message: 'The saved check results for this fix cannot be read. Prepare the fix again.',
+      });
+      const queued = await db.db
+        .select()
+        .from(schema.pullRequestAttempts)
+        .where(eq(schema.pullRequestAttempts.patchAttemptId, patchAttemptId));
+      expect(queued).toEqual([]);
+      expect(logged).toEqual([expect.stringContaining(patchAttemptId)]);
+      expect(logged[0]).not.toContain('customer-secret');
+      await cleanupUser(userId);
+    });
+  });
+
   it('creates a PENDING pull request attempt for an eligible verification run', async () => {
     const { cookie, userId } = await createAuthenticatedUser();
     const { repositoryId } = await connectRepository(userId);

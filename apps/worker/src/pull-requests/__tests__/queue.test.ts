@@ -640,5 +640,27 @@ describe('pull request attempt queue (real database)', () => {
         expect(logged[0]).not.toContain('customer-secret');
       },
     );
+
+    it.each<[string, unknown]>([
+      ['none saved', null],
+      ['an empty list', []],
+      ['a check that is null', [null]],
+      ['a check with no result', [{ name: 'customer-secret', detail: 'customer-secret' }]],
+      ['not a list', 'customer-secret'],
+    ])(
+      'publishes nothing without readable check results: %s',
+      async (_name, postconditionResult) => {
+        const { attempt, repo, logged } = await publishWith({ postconditionResult });
+        expect(attempt).toMatchObject({
+          status: 'REFUSED',
+          failureCategory: 'POLICY_REFUSAL',
+          failureReason: expect.stringMatching(/check results.*prepare the fix again/i),
+        });
+        expectNothingPublished(repo);
+        expect(logged).toEqual([expect.stringContaining(attempt.id)]);
+        expect(logged[0]).toContain('unreadableFields');
+        expect(logged[0]).not.toContain('customer-secret');
+      },
+    );
   });
 });

@@ -132,6 +132,13 @@ function reVerifyEligibility(
       reason: `verification run status is ${context.verificationRunStatus}, not PASSED -- only a passed sandbox verification may authorize publication`,
     };
   }
+  if (context.postconditionChecks === null) {
+    return {
+      kind: 'refused',
+      reason:
+        'The saved check results for this fix are missing or cannot be read, so nothing was published. Prepare the fix again, then verify it.',
+    };
+  }
   if (context.verificationDiffSha256 === null) {
     return {
       kind: 'refused',

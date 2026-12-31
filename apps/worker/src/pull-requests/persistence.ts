@@ -1,14 +1,11 @@
 import { and, desc, eq, ne } from 'drizzle-orm';
 import { schema, type Database } from '@patchwork/db';
-import { readStoredJson, verificationManifestSchema } from '@patchwork/db/stored-json';
+import {
+  postconditionChecksSchema,
+  readStoredJson,
+  verificationManifestSchema,
+} from '@patchwork/db/stored-json';
 import type { PublishContext, PublishOutcome, UnreadableRecord } from './types.js';
-
-/** Matches apps/api/src/remediation/types.ts's PostconditionCheck shape (patch_attempts.postcondition_result's persisted jsonb) -- not re-imported across the app boundary, per ADR-001. */
-interface PersistedPostconditionCheck {
-  name: string;
-  passed: boolean;
-  detail: string;
-}
 
 /**
  * Everything the worker needs to publish one PullRequestAttempt, joined
@@ -119,6 +116,11 @@ export async function getPublishContext(
     });
   }
 
+  const checks = readStoredJson(postconditionChecksSchema, row.postconditionResult);
+  if (!checks.readable) {
+    unreadable.push({ record: 'check results', unreadableFields: checks.unreadableFields });
+  }
+
   const context: PublishContext = {
     patchAttemptId: row.patchAttemptId,
     impactAssessmentId: row.impactAssessmentId,
@@ -126,12 +128,9 @@ export async function getPublishContext(
     diff: row.diff,
     changedFiles: row.changedFiles,
     transformationKind: row.transformationKind,
-    postconditionChecks:
-      // eslint-disable-next-line no-restricted-syntax -- known gap: stored JSON still read without parsing it
-      ((row.postconditionResult as PersistedPostconditionCheck[] | null) ?? []).map((check) => ({
-        name: check.name,
-        passed: check.passed,
-      })),
+    postconditionChecks: checks.readable
+      ? checks.value.map(({ name, passed }) => ({ name, passed }))
+      : null,
     verificationRunId: row.verificationRunId,
     verificationRunStatus: row.verificationRunStatus,
     verificationDiffSha256: manifest.readable ? manifest.value.patch.diffSha256 : null,

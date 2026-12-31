@@ -143,19 +143,23 @@ describe('a passed verification whose saved record cannot be read', () => {
     expect(screen.queryByRole('button', { name: 'Verify again' })).toBeNull();
     expect(screen.getByText(/verification record cannot be read.*write access/i)).toBeTruthy();
   });
+});
 
-  it('says why when publishing was refused for it after the page was loaded', async () => {
+describe('publishing refused after the page was loaded', () => {
+  it.each([
+    ['verification_unreadable', /nothing was published.*verify again/i],
+    ['fix_checks_unreadable', /nothing was published.*prepare fix again/i],
+  ])('says why and what to press: %s', async (code, message) => {
     await renderReport(withRun({}));
-    vi.mocked(apiFetch).mockResolvedValue(
-      Response.json({ code: 'verification_unreadable' }, { status: 409 }),
-    );
+    vi.mocked(redirect).mockClear();
+    vi.mocked(apiFetch).mockResolvedValue(Response.json({ code }, { status: 409 }));
     await userEvent.setup().click(screen.getByRole('button', { name: 'Create pull request' }));
     await waitFor(() =>
-      expect(redirect).toHaveBeenCalledWith('/analysis-runs/run-1?error=verification_unreadable'),
+      expect(redirect).toHaveBeenCalledWith(`/analysis-runs/run-1?error=${code}`),
     );
     cleanup();
 
-    await renderReport({ error: 'verification_unreadable' });
-    expect(screen.getByText(/nothing was published.*verify again/i)).toBeTruthy();
+    await renderReport({ error: code });
+    expect(screen.getByText(message)).toBeTruthy();
   });
 });
