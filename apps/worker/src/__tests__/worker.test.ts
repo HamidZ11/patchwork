@@ -9,6 +9,7 @@ function fakeDbClient(): DbClient {
   return {
     db: {} as DbClient['db'],
     ping: vi.fn(async () => {}),
+    missingMigrations: vi.fn(async () => []),
     close: vi.fn(async () => {}),
   };
 }

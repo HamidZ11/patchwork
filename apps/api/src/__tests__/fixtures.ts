@@ -27,6 +27,7 @@ export function fakeDbClient(overrides: Partial<DbClient> = {}): DbClient {
   return {
     db: {} as Database,
     ping: async () => {},
+    missingMigrations: async () => [],
     close: async () => {},
     ...overrides,
   };
