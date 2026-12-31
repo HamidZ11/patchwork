@@ -14,10 +14,19 @@ const ROUTE_CHECKS_REPOSITORY_ACCESS = {
     'A route that takes an id must have deps.requireRepositoryAccess(...) in its preHandler, or it answers people who cannot access the repository (4d44749).',
 };
 
+// These two see only *persistence.ts files. A route that selects a JSON column
+// itself, or the web app casting an API answer, is still up to the reviewer.
+// This one covers `row.x as T`, and the same behind `?.`, `!`, `??` or `||`.
 const STORED_JSON_IS_PARSED = {
-  selector: 'TSAsExpression[expression.type="MemberExpression"]',
+  selector: 'TSAsExpression[expression.type=/^(Member|Chain|TSNonNull|Logical)Expression$/]',
   message:
     'A stored JSON column can hold an older shape than the current type. Parse it with its zod schema; a cast hides the mismatch until the page crashes (29fb6a6).',
+};
+
+const STORED_JSON_IS_NOT_PASSED_ON = {
+  selector: 'TSPropertySignature > TSTypeAnnotation > TSUnknownKeyword',
+  message:
+    'An `unknown` field here is a stored JSON column handed on without being parsed, and whoever reads it next crashes on it. Parse it with its zod schema and give the field that type.',
 };
 
 const STUB_MATCH_NAMES_ITS_INTERFACE = {
@@ -79,13 +88,20 @@ export default tseslint.config(
     ...restrict(ROUTE_CHECKS_REPOSITORY_ACCESS),
   },
   {
-    files: ['apps/*/src/**/*persistence.ts'],
-    ...restrict(ROUTE_CHECKS_REPOSITORY_ACCESS, STORED_JSON_IS_PARSED),
-  },
-  {
     files: ['apps/api/src/analysis/impact/predicates/*.ts', 'apps/api/src/remediation/**/*.ts'],
     ignores: [...TESTS, '**/predicates/engine.ts'],
     ...restrict(ROUTE_CHECKS_REPOSITORY_ACCESS, STUB_MATCH_NAMES_ITS_INTERFACE),
+  },
+  {
+    // After the remediation block, which would otherwise replace these rules
+    // for apps/api/src/remediation/persistence.ts.
+    files: ['apps/*/src/**/*persistence.ts'],
+    ...restrict(
+      ROUTE_CHECKS_REPOSITORY_ACCESS,
+      STORED_JSON_IS_PARSED,
+      STORED_JSON_IS_NOT_PASSED_ON,
+      STUB_MATCH_NAMES_ITS_INTERFACE,
+    ),
   },
   {
     files: ['apps/worker/src/verification/e2b-template.ts'],
