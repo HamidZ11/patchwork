@@ -132,6 +132,13 @@ function reVerifyEligibility(
       reason: `verification run status is ${context.verificationRunStatus}, not PASSED -- only a passed sandbox verification may authorize publication`,
     };
   }
+  if (context.verificationDiffSha256 === null) {
+    return {
+      kind: 'refused',
+      reason:
+        'The saved verification record cannot be read, so nothing was published. Verify the fix again.',
+    };
+  }
   const actualDiffSha256 = createHash('sha256').update(context.diff).digest('hex');
   if (context.verificationDiffSha256 !== actualDiffSha256) {
     return {

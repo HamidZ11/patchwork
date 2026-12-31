@@ -1,10 +1,7 @@
 import { and, desc, eq, ne } from 'drizzle-orm';
 import { schema, type Database } from '@patchwork/db';
-import type { PublishContext, PublishOutcome } from './types.js';
-
-interface VerificationManifestShape {
-  patch?: { diffSha256?: string };
-}
+import { readStoredJson, verificationManifestSchema } from '@patchwork/db/stored-json';
+import type { PublishContext, PublishOutcome, UnreadableRecord } from './types.js';
 
 /** Matches apps/api/src/remediation/types.ts's PostconditionCheck shape (patch_attempts.postcondition_result's persisted jsonb) -- not re-imported across the app boundary, per ADR-001. */
 interface PersistedPostconditionCheck {
@@ -23,11 +20,14 @@ interface PersistedPostconditionCheck {
  * getPatchAttemptForVerification: ownership was already enforced when the
  * PENDING row was created via the API route. That was then: run.ts asks
  * GitHub about `requestedBy` again before each write.
+ *
+ * Saved JSON that cannot be read is absent from the context, which run.ts
+ * refuses to publish without, and listed in `unreadable` for the log.
  */
 export async function getPublishContext(
   db: Database,
   pullRequestAttemptId: string,
-): Promise<PublishContext | null> {
+): Promise<{ context: PublishContext; unreadable: UnreadableRecord[] } | null> {
   const [row] = await db
     .select({
       patchAttemptId: schema.patchAttempts.id,
@@ -110,10 +110,16 @@ export async function getPublishContext(
     .where(eq(schema.verificationSteps.verificationRunId, row.verificationRunId))
     .orderBy(schema.verificationSteps.sequence);
 
-  // eslint-disable-next-line no-restricted-syntax -- known gap: stored JSON still read without parsing it
-  const manifest = row.verificationManifest as VerificationManifestShape | null;
+  const unreadable: UnreadableRecord[] = [];
+  const manifest = readStoredJson(verificationManifestSchema, row.verificationManifest);
+  if (!manifest.readable) {
+    unreadable.push({
+      record: 'verification record',
+      unreadableFields: manifest.unreadableFields,
+    });
+  }
 
-  return {
+  const context: PublishContext = {
     patchAttemptId: row.patchAttemptId,
     impactAssessmentId: row.impactAssessmentId,
     patchAttemptStatus: row.patchAttemptStatus,
@@ -128,7 +134,7 @@ export async function getPublishContext(
       })),
     verificationRunId: row.verificationRunId,
     verificationRunStatus: row.verificationRunStatus,
-    verificationDiffSha256: manifest?.patch?.diffSha256 ?? null,
+    verificationDiffSha256: manifest.readable ? manifest.value.patch.diffSha256 : null,
     verificationSteps: stepRows,
     nodeVersion: row.nodeVersion,
     nodeVersionSource: row.nodeVersionSource,
@@ -149,6 +155,7 @@ export async function getPublishContext(
         ? { githubUserId: row.requesterGithubUserId, githubLogin: row.requesterGithubLogin }
         : null,
   };
+  return { context, unreadable };
 }
 
 /**

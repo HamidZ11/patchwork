@@ -25,6 +25,7 @@ export interface PublishContext {
   postconditionChecks: { name: string; passed: boolean }[];
   verificationRunId: string;
   verificationRunStatus: string;
+  /** The hash of the diff that was verified, or null if the saved record of it cannot be read. */
   verificationDiffSha256: string | null;
   verificationSteps: {
     kind: string;
@@ -48,6 +49,13 @@ export interface PublishContext {
   migrationRequirement: string;
   /** Who asked for this pull request, or null if that was never recorded. */
   requestedBy: { githubUserId: number; githubLogin: string } | null;
+}
+
+/** Saved JSON that could not be read while loading a PublishContext: what it
+ * was and which fields stopped it, never what it held. */
+export interface UnreadableRecord {
+  record: 'verification record';
+  unreadableFields: string[];
 }
 
 export interface PublishOutcome {

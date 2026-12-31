@@ -53,8 +53,8 @@ export async function processNextPendingPullRequestAttempt(
   deps.logger.info({ pullRequestAttemptId: claimed.id }, 'claimed pull request attempt');
 
   try {
-    const context = await getPublishContext(deps.db, claimed.id);
-    if (!context) {
+    const loaded = await getPublishContext(deps.db, claimed.id);
+    if (!loaded) {
       await completePullRequestAttempt(
         deps.db,
         claimed.id,
@@ -63,6 +63,13 @@ export async function processNextPendingPullRequestAttempt(
         ),
       );
       return true;
+    }
+    const { context, unreadable } = loaded;
+    for (const { record, unreadableFields } of unreadable) {
+      deps.logger.error(
+        { pullRequestAttemptId: claimed.id, unreadableFields },
+        `saved ${record} could not be read`,
+      );
     }
 
     const priorAttempts = await getPullRequestAttemptsForPatchAttempt(
