@@ -271,6 +271,22 @@ than self-host) — a security boundary, not a scaling one. See
 - Whether `apps/api` and `apps/worker` remain separate deployable processes
   or are ever split further — not expected before this needs revisiting.
 
+## Open bugs
+
+- **AI explanations hide saved data they cannot read** (found 2026-12-31).
+  `getAssessmentForExplanation` in `apps/api/src/explanations/persistence.ts`:
+  - If the saved Stripe evidence cannot be parsed, the model is given an
+    empty SDK list, as if no Stripe SDK had been found. Nothing is logged and
+    the reader is not told.
+  - The latest verification's status is passed on without reading its saved
+    record, so the model can be told `PASSED` for a run the report shows as
+    "Verification record cannot be read".
+
+  The report hides the "Explain" button when the evidence cannot be read, but
+  the endpoint still answers if called. The fix is to treat both the way the
+  report does (`readSavedEvidence`, `readStoredJson`): refuse or say so, and
+  log the wrong fields without their contents.
+
 ## Deferred
 
 Any design for API-change ingestion, impact analysis, patch generation, or
