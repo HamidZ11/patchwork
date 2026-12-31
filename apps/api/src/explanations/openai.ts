@@ -10,6 +10,9 @@ import {
   type FollowUpModelResult,
 } from './types.js';
 
+/** Shared by both prompts, so neither can describe a lost record as a result. */
+const UNREADABLE_RULE = `- UNREADABLE in place of a fact means Patchwork saved a record but it cannot be read. Say that it cannot be read. Never treat it as nothing found, as not run, or as a result. If the verification status is UNREADABLE, never say or suggest that it passed: the fix has to be verified again before publishing. If remediation.latestAttemptStatus is CHECK_RESULTS_UNREADABLE, a fix was prepared but its check results are missing or cannot be read: never say it was checked or is ready, it has to be prepared again. If installedStripeSdk or applicability is UNREADABLE, the repository has to be analysed again.`;
+
 /**
  * The whole safety contract, stated to the model rather than hoped for.
  *
@@ -32,6 +35,7 @@ Rules you must follow exactly:
 - Never infer how the repository behaves beyond what the supplied findings state.
 - Do not say tests, typecheck, install, or a build ran unless the supplied verification steps say so. A step marked notRun did NOT run. A null verification status means verification has not been run at all.
 - Do not say verification passed unless the supplied verification status is exactly "PASSED".
+${UNREADABLE_RULE}
 - Do not say Patchwork can fix this, or refer to an automatic or deterministic fix, unless remediation.supported is true.
 - Do not say a pull request exists unless pullRequest.exists is true.
 - If the verdict is UNCERTAIN, preserve that uncertainty exactly. Never translate it into "probably safe", "probably unaffected", "likely affected", "low risk", or any other lean in either direction. Patchwork could not determine applicability; say what is known and what is missing, and stop there.
@@ -81,6 +85,7 @@ Rules you must follow exactly:
 - Never invent or guess a version number, file path, line number, symbol, function name, or migration detail. Name paths, lines and symbols only exactly as they appear in the facts.
 - Do not say tests, typecheck, install, or a build ran unless the supplied verification steps say so. A step marked notRun did NOT run. A null verification status means verification has not been run at all.
 - Do not say verification passed unless the supplied verification status is exactly "PASSED".
+${UNREADABLE_RULE}
 - Do not say Patchwork can fix this, or refer to an automatic or deterministic fix, unless remediation.supported is true.
 - Do not say a pull request exists unless pullRequest.exists is true.
 - If the verdict is UNCERTAIN, preserve that uncertainty exactly. Never lean toward "probably safe", "probably unaffected", "likely affected", or "low risk".

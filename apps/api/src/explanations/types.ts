@@ -7,7 +7,7 @@ import { z } from 'zod';
  * is on the full identity, not just the assessment), so a previous version's
  * generation stays auditable.
  */
-export const EXPLANATION_PROMPT_VERSION = 'impact-explanation-v2';
+export const EXPLANATION_PROMPT_VERSION = 'impact-explanation-v3';
 
 /** Only the two verdicts an explanation is offered for. NOT_AFFECTED is
  * deliberately absent: a proven negative is already fully carried by the
@@ -33,6 +33,14 @@ export const explanationSchema = z.object({
 export type Explanation = z.infer<typeof explanationSchema>;
 
 /**
+ * Sent in place of a fact whose saved record cannot be read. Leaving it out,
+ * or sending an empty list, would read as "Patchwork looked and found none".
+ */
+export const UNREADABLE = 'UNREADABLE';
+/** In place of a prepared fix's status when its check results cannot be read. */
+export const CHECK_RESULTS_UNREADABLE = 'CHECK_RESULTS_UNREADABLE';
+
+/**
  * Exactly what is sent to the model -- a small, server-built object of facts
  * Patchwork has already established, never repository source, never an
  * archive, never a credential. Every field is either Patchwork's own derived
@@ -42,17 +50,12 @@ export interface ExplanationContext {
   verdict: ExplainableStatus;
   providerChange: { title: string; sourceUrl: string };
   /** Per workspace: what Patchwork concluded about applicability and why. */
-  applicability: {
-    workspacePath: string;
-    applicability: string;
-    reason: string;
-  }[];
+  applicability:
+    { workspacePath: string; applicability: string; reason: string }[] | typeof UNREADABLE;
   /** Resolved Stripe SDK evidence per workspace, or an explicit unknown. */
-  installedStripeSdk: {
-    workspacePath: string;
-    declaredRange: string;
-    resolvedVersion: string | null;
-  }[];
+  installedStripeSdk:
+    | { workspacePath: string; declaredRange: string; resolvedVersion: string | null }[]
+    | typeof UNREADABLE;
   /** Confirmed locations, capped -- `findingsCount` carries the real total. */
   findings: { sourceFile: string; line: number; matchedSymbol: string }[];
   findingsCount: number;
@@ -63,6 +66,7 @@ export interface ExplanationContext {
     latestAttemptStatus: string | null;
   };
   verification: {
+    /** UNREADABLE, with no steps, when it passed but its record cannot be read. */
     status: string | null;
     /** `notRun` distinguishes "Patchwork synthesised this step" from "it ran". */
     steps: { kind: string; status: string; notRun: boolean }[];
@@ -82,7 +86,7 @@ export type ModelUsage = { inputTokens: number | null; outputTokens: number | nu
  * explanation prompt, though nothing is cached under it today: answers are
  * returned and not stored (the conversation lives in the reader's page).
  */
-export const FOLLOW_UP_PROMPT_VERSION = 'impact-follow-up-v2';
+export const FOLLOW_UP_PROMPT_VERSION = 'impact-follow-up-v3';
 
 /** Bounds on what a caller may send, enforced at the API so cost and prompt
  * size stay bounded however the endpoint is called. */

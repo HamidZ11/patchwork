@@ -273,19 +273,13 @@ than self-host) — a security boundary, not a scaling one. See
 
 ## Open bugs
 
-- **AI explanations hide saved data they cannot read** (found 2026-12-31).
-  `getAssessmentForExplanation` in `apps/api/src/explanations/persistence.ts`:
-  - If the saved Stripe evidence cannot be parsed, the model is given an
-    empty SDK list, as if no Stripe SDK had been found. Nothing is logged and
-    the reader is not told.
-  - The latest verification's status is passed on without reading its saved
-    record, so the model can be told `PASSED` for a run the report shows as
-    "Verification record cannot be read".
+None recorded.
 
-  The report hides the "Explain" button when the evidence cannot be read, but
-  the endpoint still answers if called. The fix is to treat both the way the
-  report does (`readSavedEvidence`, `readStoredJson`): refuse or say so, and
-  log the wrong fields without their contents.
+Fixed: the AI explanations bug noted here on 2026-12-31, where the model was
+told no Stripe SDK was found, or that a verification had passed, when the
+saved record could not be read. It is now sent `UNREADABLE` in place of that
+fact, and the wrong fields are logged without their contents
+(`apps/api/src/explanations/persistence.ts`).
 
 ## Deferred
 
