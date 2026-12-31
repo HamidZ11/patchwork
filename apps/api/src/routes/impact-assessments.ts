@@ -143,9 +143,15 @@ export function registerImpactAssessmentsRoutes(
         deps.db,
         run.assessments.map((assessment) => assessment.id),
       );
-      const allPatchAttemptIds = [...patchAttemptsByAssessment.values()].flatMap((attempts) =>
-        attempts.map((attempt) => attempt.id),
-      );
+      const allPatchAttempts = [...patchAttemptsByAssessment.values()].flat();
+      const allPatchAttemptIds = allPatchAttempts.map((attempt) => attempt.id);
+      for (const { id, unreadableCheckFields } of allPatchAttempts) {
+        if (!unreadableCheckFields) continue;
+        request.log.error(
+          { patchAttemptId: id, unreadableFields: unreadableCheckFields },
+          'saved check results could not be read',
+        );
+      }
       const verificationRunsByPatchAttempt = await getVerificationRunsForPatchAttempts(
         deps.db,
         allPatchAttemptIds,
@@ -174,16 +180,18 @@ export function registerImpactAssessmentsRoutes(
             ...assessment,
             remediationSupported:
               findRecipeForPredicateKind(assessment.predicateKind) !== undefined,
-            patchAttempts: (patchAttemptsByAssessment.get(assessment.id) ?? []).map((attempt) => ({
-              ...attempt,
-              verificationRuns: (verificationRunsByPatchAttempt.get(attempt.id) ?? []).map(
-                ({ unreadableManifestFields, ...verificationRun }) => ({
-                  ...verificationRun,
-                  recordUnreadable: unreadableManifestFields !== null,
-                }),
-              ),
-              pullRequestAttempts: pullRequestAttemptsByPatchAttempt.get(attempt.id) ?? [],
-            })),
+            patchAttempts: (patchAttemptsByAssessment.get(assessment.id) ?? []).map(
+              ({ unreadableCheckFields: _logged, ...attempt }) => ({
+                ...attempt,
+                verificationRuns: (verificationRunsByPatchAttempt.get(attempt.id) ?? []).map(
+                  ({ unreadableManifestFields, ...verificationRun }) => ({
+                    ...verificationRun,
+                    recordUnreadable: unreadableManifestFields !== null,
+                  }),
+                ),
+                pullRequestAttempts: pullRequestAttemptsByPatchAttempt.get(attempt.id) ?? [],
+              }),
+            ),
           })),
         },
       });

@@ -110,7 +110,8 @@ const patchAttempt = {
   failureReason: null,
   changedFiles: ['src/billing.ts'],
   diff: '',
-  postconditionResult: null,
+  postconditionResult: [{ name: 'source parses', passed: true, detail: 'src/billing.ts' }] as
+    object[] | null,
   createdAt: '2026-01-01T00:00:00.000Z',
   verificationRuns: [verificationRun] as object[],
   pullRequestAttempts: [] as object[],
@@ -126,7 +127,7 @@ describe('a passed verification whose saved record cannot be read', () => {
     await renderReport(withRun({ recordUnreadable: true }));
     expect(screen.getAllByText(/verification record cannot be read/i).length).toBeGreaterThan(0);
     expect(screen.queryByText(/verification passed|passed runtime verification and/i)).toBeNull();
-    expect(screen.queryByText(/^passed$/i)).toBeNull();
+    expect(screen.queryByText('npm run test')).toBeNull();
     expect(screen.queryByRole('button', { name: 'Create pull request' })).toBeNull();
     expect(screen.getByRole('button', { name: 'Verify again' })).toBeTruthy();
   });
@@ -135,6 +136,7 @@ describe('a passed verification whose saved record cannot be read', () => {
     await renderReport(withRun({}));
     expect(screen.queryByText(/cannot be read/i)).toBeNull();
     expect(screen.getByText('Runtime verification passed')).toBeTruthy();
+    expect(screen.getByText('npm run test')).toBeTruthy();
     expect(screen.getByRole('button', { name: 'Create pull request' })).toBeTruthy();
   });
 
@@ -161,5 +163,32 @@ describe('publishing refused after the page was loaded', () => {
 
     await renderReport({ error: code });
     expect(screen.getByText(message)).toBeTruthy();
+  });
+});
+
+describe('a prepared fix whose saved check results cannot be read', () => {
+  const unreadable = {
+    assessment: { patchAttempts: [{ ...patchAttempt, postconditionResult: null }] },
+  };
+
+  it('is not shown as validated or ready, and offers "Prepare fix again"', async () => {
+    await renderReport(unreadable);
+    expect(screen.getAllByText(/check results .*cannot be read/i).length).toBeGreaterThan(0);
+    expect(screen.queryByText(/static validation passed|ready to publish/i)).toBeNull();
+    expect(screen.queryByRole('button', { name: 'Create pull request' })).toBeNull();
+    expect(screen.getByRole('button', { name: 'Prepare fix again' })).toBeTruthy();
+  });
+
+  it('is told apart from one that can be read', async () => {
+    await renderReport(withRun({}));
+    expect(screen.getByText('Static validation passed')).toBeTruthy();
+    expect(screen.getByText(/ready to publish/i)).toBeTruthy();
+    expect(screen.queryByText(/cannot be read/i)).toBeNull();
+  });
+
+  it('tells a read-only viewer who can prepare it again', async () => {
+    await renderReport({ run: { viewerCanWrite: false }, ...unreadable });
+    expect(screen.queryByRole('button', { name: 'Prepare fix again' })).toBeNull();
+    expect(screen.getByText(/check results .*cannot be read.*write access/i)).toBeTruthy();
   });
 });

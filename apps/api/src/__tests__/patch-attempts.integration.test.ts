@@ -10,6 +10,7 @@ import { upsertInstallationAndRepositories } from '../github/persistence.js';
 import { STRIPE_BASIL_INVOICE_SUBSCRIPTION_RULE } from '../analysis/impact/rules/stripe-basil-invoice-subscription.js';
 import { STRIPE_BASIL_RETRIEVE_UPCOMING_RULE } from '../analysis/impact/rules/stripe-basil-retrieve-upcoming.js';
 import {
+  captureErrorLogs,
   everyoneCanWrite,
   fakeGitHubAppAuth,
   fakeGitHubClient,
@@ -576,5 +577,67 @@ describe('patch attempts (real database)', () => {
     expect(unsupported?.remediationSupported).toBe(false);
 
     await cleanupUser(userId);
+  });
+
+  describe('when the saved check results cannot be read', () => {
+    it.each<[string, unknown]>([
+      ['a check that is null', [null]],
+      ['a check with no detail', [{ name: 'customer-secret', passed: true }]],
+      ['text', 'customer-secret'],
+      ['an empty list', []],
+      ['none saved', null],
+    ])('the report gets no results and it is logged: %s', async (_name, postconditionResult) => {
+      const { cookie, userId } = await createAuthenticatedUser();
+      const { repositoryId } = await connectRepository(userId);
+      const { analysisRunId } = await triggerAnalysisAndAssess(
+        cookie,
+        repositoryId,
+        affectedFixtureFiles(),
+      );
+      const assessmentId = await getAssessmentId(
+        analysisRunId,
+        STRIPE_BASIL_INVOICE_SUBSCRIPTION_RULE.providerChange.externalId,
+      );
+      const seed = async (values: { status: string; postconditionResult: unknown }) => {
+        const [row] = await db.db
+          .insert(schema.patchAttempts)
+          .values({
+            impactAssessmentId: assessmentId,
+            transformationKind: 'test',
+            transformationVersion: 'v1',
+            ...values,
+          })
+          .returning({ id: schema.patchAttempts.id });
+        return row!.id;
+      };
+      const checks = [{ name: 'source parses', passed: true, detail: 'src/billing.ts' }];
+      const readableId = await seed({ status: 'GENERATED', postconditionResult: checks });
+      // Never reached the checks, so there is nothing missing.
+      const refusedId = await seed({ status: 'REFUSED', postconditionResult: null });
+      const brokenId = await seed({ status: 'GENERATED', postconditionResult });
+      const app = buildApp(testAppDeps({ db, githubClient: fakeGitHubClient(everyoneCanWrite) }));
+      const logged = captureErrorLogs(app);
+
+      const response = await app.inject({
+        method: 'GET',
+        url: `/analysis-runs/${analysisRunId}`,
+        headers: { cookie },
+      });
+
+      expect(response.statusCode).toBe(200);
+      const { analysisRun } = response.json() as {
+        analysisRun: {
+          assessments: { patchAttempts: { id: string; postconditionResult: unknown }[] }[];
+        };
+      };
+      const attempts = analysisRun.assessments.flatMap((assessment) => assessment.patchAttempts);
+      expect(
+        Object.fromEntries(attempts.map((attempt) => [attempt.id, attempt.postconditionResult])),
+      ).toEqual({ [readableId]: checks, [refusedId]: null, [brokenId]: null });
+      expect(logged).toEqual([expect.stringContaining(brokenId)]);
+      expect(logged[0]).not.toContain('customer-secret');
+
+      await cleanupUser(userId);
+    });
   });
 });

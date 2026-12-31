@@ -25,7 +25,7 @@ const patchAttempt = {
   failureReason: null,
   changedFiles: [],
   diff: '',
-  postconditionResult: [],
+  postconditionResult: [{ name: 'source parses', passed: true, detail: 'src/billing.ts' }],
   createdAt: '2026-01-01T00:00:00.000Z',
   verificationRuns: [] as object[],
   pullRequestAttempts: [] as object[],

@@ -1,5 +1,10 @@
 import { and, desc, eq, inArray } from 'drizzle-orm';
 import { schema, type Database } from '@patchwork/db';
+import {
+  postconditionChecksSchema,
+  readStoredJson,
+  type PostconditionCheck,
+} from '@patchwork/db/stored-json';
 import { repositoryAccessibleTo } from '../github/repository-access.js';
 import type { GeneratePatchAttemptResult } from './types.js';
 
@@ -12,9 +17,15 @@ export interface PersistedPatchAttempt {
   failureReason: string | null;
   changedFiles: string[];
   diff: string | null;
-  postconditionResult: unknown;
+  postconditionResult: PostconditionCheck[] | null;
   createdAt: Date;
   completedAt: Date | null;
+}
+
+export interface SavedPatchAttempt extends PersistedPatchAttempt {
+  /** Set when check results should be there but are missing or cannot be read:
+   * which fields, for the log. `postconditionResult` is then null. */
+  unreadableCheckFields: string[] | null;
 }
 
 /**
@@ -48,7 +59,7 @@ export async function createPatchAttempt(
     })
     .returning();
   if (!row) throw new Error('failed to persist patch attempt');
-  return row;
+  return { ...row, postconditionResult: params.result.postconditionResult ?? null };
 }
 
 /**
@@ -60,8 +71,8 @@ export async function createPatchAttempt(
 export async function getPatchAttemptsForAssessments(
   db: Database,
   impactAssessmentIds: string[],
-): Promise<Map<string, PersistedPatchAttempt[]>> {
-  const result = new Map<string, PersistedPatchAttempt[]>();
+): Promise<Map<string, SavedPatchAttempt[]>> {
+  const result = new Map<string, SavedPatchAttempt[]>();
   if (impactAssessmentIds.length === 0) return result;
 
   const rows = await db
@@ -72,7 +83,17 @@ export async function getPatchAttemptsForAssessments(
 
   for (const row of rows) {
     const list = result.get(row.impactAssessmentId) ?? [];
-    list.push(row);
+    // Only a prepared fix always has results. One that was refused may have
+    // stopped before any check ran.
+    const checks =
+      row.status === 'GENERATED' || row.postconditionResult !== null
+        ? readStoredJson(postconditionChecksSchema, row.postconditionResult)
+        : null;
+    list.push({
+      ...row,
+      postconditionResult: checks?.readable ? checks.value : null,
+      unreadableCheckFields: checks?.readable === false ? checks.unreadableFields : null,
+    });
     result.set(row.impactAssessmentId, list);
   }
   return result;

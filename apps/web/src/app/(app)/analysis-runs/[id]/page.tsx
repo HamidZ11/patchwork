@@ -161,6 +161,8 @@ interface PatchAttempt {
   failureReason: string | null;
   changedFiles: string[];
   diff: string | null;
+  /** Null on a prepared fix when its saved results are missing or cannot be
+   * read. It is then never shown as validated, and never publishable. */
   postconditionResult: PostconditionCheck[] | null;
   createdAt: string;
   verificationRuns: VerificationRun[];
@@ -742,6 +744,12 @@ function provesFix(run: VerificationRun | undefined): boolean {
   return run?.status === 'PASSED' && !run.recordUnreadable;
 }
 
+/** A prepared fix whose check results are missing or cannot be read. The API
+ * and the worker both refuse to publish one. */
+function lostCheckResults(attempt: PatchAttempt | undefined): boolean {
+  return attempt?.status === 'GENERATED' && !attempt.postconditionResult?.length;
+}
+
 function verificationStatusStyle(run: VerificationRun): { dot: string; text: string } {
   return VERIFICATION_STATUS_STYLE[run.recordUnreadable ? 'INFRA_ERROR' : run.status];
 }
@@ -909,6 +917,7 @@ function NeedsWriteAccess({ action }: { action: string }) {
  * it's a policy decision, not a broken attempt (Section 25). */
 function fixStageTone(attempt: PatchAttempt | undefined): StageTone {
   if (!attempt) return 'neutral';
+  if (lostCheckResults(attempt)) return 'failure';
   if (attempt.status === 'GENERATED') return 'success';
   if (attempt.status === 'FAILED') return 'failure';
   return 'neutral';
@@ -1019,12 +1028,15 @@ function PullRequestSection({
   analysisRunId,
   viewerCanWrite,
   latestVerificationRun,
+  fixChecksLost,
   pullRequestAttempts,
   publishedForAssessment,
 }: {
   analysisRunId: string;
   viewerCanWrite: boolean;
   latestVerificationRun: VerificationRun | undefined;
+  /** See lostCheckResults: no verification can make this fix publishable. */
+  fixChecksLost: boolean;
   pullRequestAttempts: PullRequestAttempt[];
   /**
    * An OPENED pull request belonging to a different patch attempt of the same
@@ -1035,7 +1047,9 @@ function PullRequestSection({
   publishedForAssessment: PullRequestAttempt | undefined;
 }) {
   const passedVerificationRunId =
-    latestVerificationRun && provesFix(latestVerificationRun) ? latestVerificationRun.id : null;
+    !fixChecksLost && latestVerificationRun && provesFix(latestVerificationRun)
+      ? latestVerificationRun.id
+      : null;
   const [latest, ...earlier] = pullRequestAttempts;
 
   // A workflow prerequisite, not an error: publishing is gated on a passed
@@ -1044,7 +1058,15 @@ function PullRequestSection({
   // exists for the assessment -- an unmet prerequisite for an action that is
   // no longer on offer is noise, and the block below is the real answer.
   if (!latest && !passedVerificationRunId && !publishedForAssessment) {
-    return <Blocked reason="Requires a passed runtime verification before publishing." />;
+    return (
+      <Blocked
+        reason={
+          fixChecksLost
+            ? 'Requires a fix with readable check results before publishing.'
+            : 'Requires a passed runtime verification before publishing.'
+        }
+      />
+    );
   }
 
   const isActive = latest !== undefined && ACTIVE_PULL_REQUEST_STATUSES.has(latest.status);
@@ -1482,7 +1504,7 @@ function FixStageContent({
   actionInOpening: boolean;
 }) {
   const buttonVariant =
-    !latestAttempt || latestAttempt.status === 'REFUSED' || latestAttempt.status === 'FAILED'
+    !latestAttempt || latestAttempt.status !== 'GENERATED' || lostCheckResults(latestAttempt)
       ? 'primary'
       : 'quiet';
 
@@ -1699,8 +1721,7 @@ function MigrationRequirement({ text }: { text: string }) {
  * what was produced -> what it changes -> what was proved about it.
  *
  * Each part is rendered only from real persisted data, and an absent part
- * says so rather than rendering nothing: some real GENERATED attempts carry
- * no diff and no postconditions at all, and silence there would read as
+ * says so rather than rendering nothing: silence there would read as
  * "nothing to see" instead of "not recorded".
  */
 function PatchAttemptArtifact({ attempt }: { attempt: PatchAttempt }) {
@@ -1730,7 +1751,8 @@ function PatchAttemptArtifact({ attempt }: { attempt: PatchAttempt }) {
         <StaticValidation checks={checks} />
       ) : (
         <span className="text-xs text-fg-tertiary">
-          No static validation recorded for this patch attempt.
+          The saved check results for this fix are missing or cannot be read, so it cannot be
+          published.
         </span>
       )}
     </div>
@@ -2203,7 +2225,16 @@ function NextAction({
       </>
     );
   } else if (latestAttempt?.status === 'GENERATED') {
-    if (verification?.recordUnreadable) {
+    if (lostCheckResults(latestAttempt)) {
+      text = viewerCanWrite
+        ? 'The saved check results for this fix cannot be read. Prepare the fix again before publishing.'
+        : 'The saved check results for this fix cannot be read. Someone with write access can prepare it again.';
+      actions = (
+        <StageLink stage="05" variant="primary">
+          {viewerCanWrite ? 'Go to the fix' : 'See the fix'}
+        </StageLink>
+      );
+    } else if (verification?.recordUnreadable) {
       text = viewerCanWrite
         ? 'The saved verification record cannot be read. Verify the fix again before publishing.'
         : 'The saved verification record cannot be read. Someone with write access can verify the fix again.';
@@ -2492,6 +2523,7 @@ function AssessmentReport({
                   analysisRunId={analysisRunId}
                   viewerCanWrite={viewerCanWrite}
                   latestVerificationRun={latestAttempt.verificationRuns[0]}
+                  fixChecksLost={lostCheckResults(latestAttempt)}
                   pullRequestAttempts={latestAttempt.pullRequestAttempts}
                   publishedForAssessment={publishedForAssessment}
                 />
