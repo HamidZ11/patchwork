@@ -11,6 +11,7 @@ import { upsertProviderChangeAndRuleVersion } from '../analysis/impact-persisten
 import { STRIPE_BASIL_RETRIEVE_UPCOMING_RULE } from '../analysis/impact/rules/stripe-basil-retrieve-upcoming.js';
 import { STRIPE_CLOVER_SCHEDULE_ITERATIONS_RULE } from '../analysis/impact/rules/stripe-clover-schedule-iterations.js';
 import {
+  captureErrorLogs,
   fakeGitHubAppAuth,
   fakeGitHubClientWithArchive,
   testAppDeps,
@@ -359,6 +360,95 @@ describe('impact assessments (real database)', () => {
     expect(findings).toHaveLength(1); // not duplicated across the two triggers
 
     await cleanupUser(userId);
+  });
+
+  describe('when the saved evidence cannot be read', () => {
+    const cutOff = { schemaVersion: 1, installedSdks: [], clientVersions: [] };
+
+    async function savedVerdicts(analysisRunId: string) {
+      return db.db
+        .select({
+          id: schema.impactAssessments.id,
+          status: schema.impactAssessments.status,
+          reason: schema.impactAssessments.reason,
+        })
+        .from(schema.impactAssessments)
+        .where(eq(schema.impactAssessments.analysisRunId, analysisRunId))
+        .orderBy(schema.impactAssessments.id);
+    }
+
+    it('cut-off evidence never turns an affected repository into "Not affected"', async () => {
+      const { cookie, userId } = await createAuthenticatedUser();
+      const { repositoryId } = await connectRepository(userId);
+      const { app, analysisRunId } = await triggerAnalysis(
+        cookie,
+        repositoryId,
+        affectedFixtureFiles(),
+      );
+      const assess = () =>
+        app.inject({
+          method: 'POST',
+          url: `/analysis-runs/${analysisRunId}/impact-assessments`,
+          headers: { cookie },
+        });
+      await assess();
+      const before = await savedVerdicts(analysisRunId);
+      expect(before.map((verdict) => verdict.status)).toContain('AFFECTED');
+
+      await db.db
+        .update(schema.analysisEvidence)
+        .set({ evidence: cutOff })
+        .where(eq(schema.analysisEvidence.analysisRunId, analysisRunId));
+      const response = await assess();
+
+      expect(response.statusCode).toBe(409);
+      expect(response.json()).toMatchObject({
+        message: 'The saved analysis cannot be read. Analyse the repository again.',
+      });
+      expect(await savedVerdicts(analysisRunId)).toEqual(before);
+
+      await cleanupUser(userId);
+    });
+
+    it.each([
+      ['cut off', cutOff],
+      ['a newer version', { ...cutOff, schemaVersion: 2 }],
+      ['not an object', 'customer-secret'],
+      [
+        'a wrong field',
+        { ...cutOff, installedSdks: [{ packageName: 'customer-secret', resolvedVersion: 18 }] },
+      ],
+    ])('saves no verdict and logs the fields, not the contents: %s', async (_name, evidence) => {
+      const { cookie, userId } = await createAuthenticatedUser();
+      const { repositoryId } = await connectRepository(userId);
+      const { analysisRunId } = await triggerAnalysis(cookie, repositoryId, affectedFixtureFiles());
+      await db.db
+        .update(schema.analysisEvidence)
+        .set({ evidence })
+        .where(eq(schema.analysisEvidence.analysisRunId, analysisRunId));
+      const readingApp = buildApp(
+        testAppDeps({
+          db,
+          githubClient: fakeGitHubClientWithArchive(affectedFixtureFiles()),
+          githubAppAuth: fakeGitHubAppAuth(),
+        }),
+      );
+      const logged = captureErrorLogs(readingApp);
+
+      const response = await readingApp.inject({
+        method: 'POST',
+        url: `/analysis-runs/${analysisRunId}/impact-assessments`,
+        headers: { cookie },
+      });
+
+      expect(response.statusCode).toBe(409);
+      expect(await savedVerdicts(analysisRunId)).toEqual([]);
+      expect(logged).toEqual([expect.stringContaining(analysisRunId)]);
+      expect(logged[0]).toContain('unreadableFields');
+      expect(logged[0]).not.toContain('customer-secret');
+
+      await cleanupUser(userId);
+    });
   });
 
   it('upserting the ProviderChange/RuleVersion definition twice converges to one row each', async () => {

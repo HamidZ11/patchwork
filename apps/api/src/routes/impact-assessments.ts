@@ -49,6 +49,18 @@ export function registerImpactAssessmentsRoutes(
             'This analysis run has no evidence to assess (it did not complete successfully).',
         });
       }
+      if (!run.evidence.readable) {
+        // Never assessed anyway: evidence with a piece missing can look like a
+        // repository without Stripe, and come out as "Not affected".
+        request.log.error(
+          { analysisRunId: run.id, unreadableFields: run.evidence.unreadableFields },
+          'saved stripe evidence could not be read',
+        );
+        return reply.status(409).send({
+          error: 'Conflict',
+          message: 'The saved analysis cannot be read. Analyse the repository again.',
+        });
+      }
 
       let ruleAssessments;
       try {
@@ -61,7 +73,7 @@ export function registerImpactAssessmentsRoutes(
             commitSha: run.commitSha,
             githubInstallationId: run.githubInstallationId,
           },
-          run.evidence,
+          run.evidence.value,
           { client: deps.githubClient, appAuth: deps.githubAppAuth },
         );
       } catch (error) {

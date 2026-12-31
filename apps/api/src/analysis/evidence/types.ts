@@ -1,3 +1,4 @@
+import { readStoredJson, type StoredJson } from '@patchwork/db/stored-json';
 import { z } from 'zod';
 
 /**
@@ -95,3 +96,17 @@ export const stripeEvidenceSchema = z.object({
   coverage: analysisCoverageSchema,
 });
 export type StripeEvidence = z.infer<typeof stripeEvidenceSchema>;
+
+/**
+ * A run's saved evidence, or null for a run that never had any. A completed
+ * run is always saved together with its evidence (see createAnalysisRun), so
+ * one without it is unreadable, not empty: reading it as "no Stripe found"
+ * would be a false all-clear.
+ */
+export function readSavedEvidence(
+  runStatus: string,
+  stored: unknown,
+): StoredJson<StripeEvidence> | null {
+  if (stored === null && runStatus !== 'completed') return null;
+  return readStoredJson(stripeEvidenceSchema, stored);
+}

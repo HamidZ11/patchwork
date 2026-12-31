@@ -1,7 +1,8 @@
 import { and, eq, inArray } from 'drizzle-orm';
 import { schema, type Database } from '@patchwork/db';
+import type { StoredJson } from '@patchwork/db/stored-json';
 import { repositoryAccessibleTo } from '../github/repository-access.js';
-import type { StripeEvidence } from './evidence/types.js';
+import { readSavedEvidence, type StripeEvidence } from './evidence/types.js';
 import {
   impactCoverageSchema,
   type Finding,
@@ -17,7 +18,7 @@ export interface AnalysisRunForImpactAssessment {
   repositoryName: string;
   githubInstallationId: number;
   commitSha: string;
-  evidence: StripeEvidence | null;
+  evidence: StoredJson<StripeEvidence> | null;
 }
 
 /**
@@ -65,8 +66,7 @@ export async function getAnalysisRunForUser(
     .limit(1);
 
   if (!row) return null;
-  // eslint-disable-next-line no-restricted-syntax -- known gap: stored JSON still read without parsing it
-  return { ...row, evidence: (row.evidence as StripeEvidence | null) ?? null };
+  return { ...row, evidence: readSavedEvidence(row.status, row.evidence) };
 }
 
 export interface ImpactAssessmentForRemediation {

@@ -1,4 +1,5 @@
 import { writeFile } from 'node:fs/promises';
+import type { FastifyInstance } from 'fastify';
 import type { Database, DbClient } from '@patchwork/db';
 import type { AppDeps } from '../app.js';
 import type { ExplanationModel } from '../explanations/types.js';
@@ -184,4 +185,16 @@ export function testAppDeps(overrides: Partial<AppDeps> = {}): AppDeps {
     explanationModel: fakeExplanationModel(),
     ...overrides,
   };
+}
+
+/**
+ * Everything the app's requests log as an error, as text, so a test can check
+ * both that a problem was logged and that the log leaves stored contents out.
+ */
+export function captureErrorLogs(app: FastifyInstance): string[] {
+  const logged: string[] = [];
+  app.addHook('onRequest', async (request) => {
+    request.log.error = (...entry: unknown[]) => void logged.push(JSON.stringify(entry));
+  });
+  return logged;
 }
