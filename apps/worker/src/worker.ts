@@ -34,38 +34,67 @@ export interface Worker {
  * waiting a full interval between every item. Graceful shutdown waits
  * for any in-flight item to finish persisting before closing the DB
  * connection -- SIGTERM/SIGINT mid-run should not corrupt its result.
+ * Takes nothing from either queue while the database is missing migrations.
  */
 export function createWorker(deps: WorkerDeps): Worker {
   const workerId = `worker-${randomUUID()}`;
   let stopping = false;
   let pollTimer: NodeJS.Timeout | null = null;
   let inFlight: Promise<void> | null = null;
+  let migrated = false;
+  let loggedMissing = '';
+
+  /**
+   * Whether the database has every migration this code needs, by the same
+   * check as the API's /ready. Until it does, no queue may be touched: a job
+   * claimed on the old tables fails, and is saved as failed for good. Asked
+   * on every poll until the answer is yes, and logged only when it changes.
+   */
+  async function databaseIsMigrated(): Promise<boolean> {
+    if (migrated) return true;
+    const missing = await deps.db.missingMigrations();
+    if (missing.length > 0) {
+      if (missing.join() !== loggedMissing) {
+        loggedMissing = missing.join();
+        deps.logger.error(
+          { missing },
+          'database migrations missing: taking no jobs, waiting for pnpm db:migrate',
+        );
+      }
+      return false;
+    }
+    if (loggedMissing) deps.logger.info('database migrations have run: taking jobs');
+    migrated = true;
+    return true;
+  }
 
   async function tick(): Promise<void> {
     if (stopping) return;
     try {
-      const processedVerification = await processNextPendingRun({
-        db: deps.db.db,
-        githubClient: deps.githubClient,
-        githubAppAuth: deps.githubAppAuth,
-        sandboxRunner: deps.sandboxRunner,
-        logger: deps.logger,
-        workerId,
-      });
-      const processedPullRequest = processedVerification
-        ? false
-        : await processNextPendingPullRequestAttempt({
-            db: deps.db.db,
-            githubClient: deps.githubClient,
-            githubAppAuth: deps.githubAppAuth,
-            appSlug: deps.githubAppSlug,
-            logger: deps.logger,
-            workerId,
-          });
-      if ((processedVerification || processedPullRequest) && !stopping) {
-        inFlight = tick();
-        await inFlight;
-        return;
+      if (await databaseIsMigrated()) {
+        const processedVerification = await processNextPendingRun({
+          db: deps.db.db,
+          githubClient: deps.githubClient,
+          githubAppAuth: deps.githubAppAuth,
+          sandboxRunner: deps.sandboxRunner,
+          logger: deps.logger,
+          workerId,
+        });
+        const processedPullRequest = processedVerification
+          ? false
+          : await processNextPendingPullRequestAttempt({
+              db: deps.db.db,
+              githubClient: deps.githubClient,
+              githubAppAuth: deps.githubAppAuth,
+              appSlug: deps.githubAppSlug,
+              logger: deps.logger,
+              workerId,
+            });
+        if ((processedVerification || processedPullRequest) && !stopping) {
+          inFlight = tick();
+          await inFlight;
+          return;
+        }
       }
     } catch (error) {
       deps.logger.error({ err: error }, 'error while polling for worker queue work');
